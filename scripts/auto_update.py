@@ -147,22 +147,9 @@ def main():
     current_version = manifest["version"]
     check_three_versions(current_version)
 
-    # Upstream cpr-jzjc sometimes targets a host RC ahead of the latest
-    # stable host release (e.g. plugin 2.1.16 -> CPR 3.66.0-rc while
-    # releases/latest is still 3.65.0). Never "adapt" downwards.
-    lower = None
-    for part in current_range.split(","):
-        m = re.match(r"\s*>=\s*(.+)", part)
-        if m:
-            lower = parse_ver(m.group(1))
-    if lower and upstream < lower and not args.force:
-        print("changed=false")
-        print(f"current_version={current_version}")
-        print(f"new_version={current_version}")
-        print(f"upstream_version={upstream_version}")
-        print("host_behind_range=true", file=sys.stderr)
-        return
-
+    # Follow the latest stable host release: adapt even when upstream
+    # cpr-jzjc targets a host RC ahead of stable (e.g. 2.1.16 -> 3.66-rc
+    # while stable is 3.65.0), so the fork always ships for stable.
     if satisfies(upstream, current_range) and not args.force:
         print("changed=false")
         print(f"current_version={current_version}")
