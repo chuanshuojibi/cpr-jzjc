@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Adapt this cpr-jzjc fork to the latest zyycn/codex-proxy-rs release.
+
+Same scheme as the rs-quota-manager / rs-reauth-manager forks: check the
+newest upstream host release against the range declared in plugin.json
+("engines"). If the upstream version falls outside the range (or --force
+is given), this script:
+
+  * points the gateway-plugin-sdk git dependency at the upstream tag commit
+  * rewrites the host range in upstream cpr-jzjc style
+    (">=M.m.0-rc.0, <M.(m+1).0" -- rc-inclusive lower bound like upstream,
+    minor-line upper bound so host patch releases do not force a re-release)
+  * bumps the plugin patch version in plugin.json, backend/Cargo.toml and
+    frontend/package.json (upstream build.yml asserts all three match)
+  * generates docs/releases/v<new_version>.md if missing (upstream
+    build.yml refuses to release a tag without release notes)
+
+Upstream-plugin sync (merging Victor-Tau/cpr-jzjc main) is handled by the
+workflow before this script runs, not here.
+
+Prints `key=value` lines suitable for $GITHUB_OUTPUT:
+  changed, new_version, current_version, upstream_version, upstream_sha
+
+--dry-run prints what would change without writing any file.
+Stdlib only.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+UPSTREAM = "zyycn/codex-proxy-rs"
+API = "https://api.github.com"
+
+
+def api(path):
+    req = urllib.request.Request(API + path, headers={"Accept": "application/vnd.github+json"})
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.load(resp)
+
+
+def parse_ver(text):
+    # Tolerate prerelease suffixes in ranges, e.g. "3.66.0-rc.0" -> (3, 66, 0).
+    # releases/latest only returns stable host releases, so comparing the
+    # numeric base is enough: 3.66.0 satisfies ">=3.66.0-rc.0, <=3.66.0".
+    base = text.strip().lstrip("v").split("-")[0]
+    return tuple(int(p) for p in base.split("."))
+
+
+def satisfies(version, range_expr):
+    for part in range_expr.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r"(>=|<=|>|<|=)?\s*(.+)", part)
+        op, target = m.group(1) or "=", parse_ver(m.group(2))
+        if op == ">=" and not version >= target:
+            return False
+        if op == "<=" and not version <= target:
+            return False
+        if op == ">" and not version > target:
+            return False
+        if op == "<" and not version < target:
+            return False
+        if op == "=" and not version == target:
+            return False
+    return True
+
+
+def resolve_tag_commit(tag):
+    ref = api(f"/repos/{UPSTREAM}/git/ref/tags/{tag}")
+    obj = ref["object"]
+    if obj["type"] == "tag":
+        obj = api(f"/repos/{UPSTREAM}/git/tags/{obj['sha']}")["object"]
+    assert obj["type"] == "commit", f"tag {tag} does not resolve to a commit"
+    return obj["sha"]
+
+
+def sub_once(path, pattern, repl, dry_run, flags=0):
+    text = path.read_text(encoding="utf-8")
+    new, n = re.subn(pattern, repl, text, count=1, flags=flags)
+    assert n == 1, f"pattern not found in {path}: {pattern}"
+    if new != text and not dry_run:
+        path.write_text(new, encoding="utf-8")
+
+
+def check_three_versions(manifest_version):
+    """Upstream build.yml asserts plugin.json == frontend/package.json ==
+    backend/Cargo.toml; fail early with a clear message instead."""
+    pkg = json.loads((ROOT / "frontend" / "package.json").read_text(encoding="utf-8"))
+    cargo_text = (ROOT / "backend" / "Cargo.toml").read_text(encoding="utf-8")
+    cargo_version = re.search(r'(?m)^version = "([^"]+)"', cargo_text).group(1)
+    versions = {manifest_version, pkg["version"], cargo_version}
+    assert len(versions) == 1, (
+        f"version mismatch: plugin.json={manifest_version} "
+        f"frontend/package.json={pkg['version']} backend/Cargo.toml={cargo_version}"
+    )
+
+
+def write_release_notes(new_version, upstream_version, new_range, sha, dry_run):
+    notes = ROOT / "docs" / "releases" / f"v{new_version}.md"
+    if notes.exists():
+        return
+    body = f"""# v{new_version} 账号降智检测适配 CPR {upstream_version}
+
+本版由 fork 自动更新流程生成：跟随上游 Victor-Tau/cpr-jzjc，并适配宿主 codex-proxy-rs {upstream_version}。检测逻辑与上游一致，仅更新宿主兼容范围与 SDK 固定版本。
+
+## 宿主兼容性
+
+- 清单范围为 `{new_range}`。SDK 和官方打包工具固定到 [CPR v{upstream_version}](https://github.com/zyycn/codex-proxy-rs/releases/tag/v{upstream_version})（commit `{sha[:12]}`）。
+
+## 安装与切换
+
+上传对应架构的安装包并切换现有实例即可保留配置、计划、历史和指纹库。
+
+| 平台 | 安装包 |
+| --- | --- |
+| Linux x86_64 | `personal.modeltrace-health-{new_version}-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 | `personal.modeltrace-health-{new_version}-aarch64-unknown-linux-gnu.tar.gz` |
+"""
+    if not dry_run:
+        notes.parent.mkdir(parents=True, exist_ok=True)
+        notes.write_text(body, encoding="utf-8")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--force", action="store_true", help="adapt even if upstream is within range")
+    ap.add_argument("--dry-run", action="store_true", help="print planned changes, write nothing")
+    args = ap.parse_args()
+
+    latest = api(f"/repos/{UPSTREAM}/releases/latest")
+    tag = latest["tag_name"]
+    upstream_version = tag.lstrip("v")
+    upstream = parse_ver(upstream_version)
+
+    manifest_path = ROOT / "plugin.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    current_range = manifest["engines"]["codex-proxy-rs"]
+    current_version = manifest["version"]
+    check_three_versions(current_version)
+
+    # Upstream cpr-jzjc sometimes targets a host RC ahead of the latest
+    # stable host release (e.g. plugin 2.1.16 -> CPR 3.66.0-rc while
+    # releases/latest is still 3.65.0). Never "adapt" downwards.
+    lower = None
+    for part in current_range.split(","):
+        m = re.match(r"\s*>=\s*(.+)", part)
+        if m:
+            lower = parse_ver(m.group(1))
+    if lower and upstream < lower and not args.force:
+        print("changed=false")
+        print(f"current_version={current_version}")
+        print(f"new_version={current_version}")
+        print(f"upstream_version={upstream_version}")
+        print("host_behind_range=true", file=sys.stderr)
+        return
+
+    if satisfies(upstream, current_range) and not args.force:
+        print("changed=false")
+        print(f"current_version={current_version}")
+        print(f"new_version={current_version}")
+        print(f"upstream_version={upstream_version}")
+        return
+
+    sha = resolve_tag_commit(tag)
+    major, minor = upstream[0], upstream[1]
+    new_range = f">={major}.{minor}.0-rc.0, <{major}.{minor + 1}.0"
+    parts = [int(p) for p in current_version.split(".")]
+    parts[-1] += 1
+    new_version = ".".join(str(p) for p in parts)
+
+    # plugin.json: version + host range
+    sub_once(manifest_path, r'"version"\s*:\s*"[^"]+"', f'"version": "{new_version}"', args.dry_run)
+    sub_once(manifest_path, r'"codex-proxy-rs"\s*:\s*"[^"]+"', f'"codex-proxy-rs": "{new_range}"', args.dry_run)
+
+    # backend/Cargo.toml: package version + SDK revision
+    cargo = ROOT / "backend" / "Cargo.toml"
+    sub_once(cargo, r'(?m)^version = "[^"]+"', f'version = "{new_version}"', args.dry_run)
+    sub_once(cargo, r'(gateway-plugin-sdk[^\n]*?rev = ")[0-9a-f]{40}(")', rf"\g<1>{sha}\g<2>", args.dry_run)
+
+    # frontend/package.json: version (required, build.yml asserts equality)
+    pkg = ROOT / "frontend" / "package.json"
+    sub_once(pkg, r'"version"\s*:\s*"[^"]+"', f'"version": "{new_version}"', args.dry_run)
+
+    write_release_notes(new_version, upstream_version, new_range, sha, args.dry_run)
+
+    print("changed=true")
+    print(f"current_version={current_version}")
+    print(f"new_version={new_version}")
+    print(f"upstream_version={upstream_version}")
+    print(f"upstream_sha={sha}")
+    if args.dry_run:
+        print(f"dry_run_range={new_range}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
