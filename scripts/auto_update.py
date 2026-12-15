@@ -29,6 +29,7 @@ import json
 import os
 import re
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -44,6 +45,26 @@ def api(path):
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.load(resp)
+
+
+def api_exists(path):
+    try:
+        api(path)
+        return True
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return False
+        raise
+
+
+def release_stuck(current_version):
+    """True if this fork tagged v<current> but never published a release
+    (e.g. the build failed after tagging). Re-adapting bumps the patch
+    version and retries the release instead of staying stuck forever."""
+    repo = os.environ.get("GITHUB_REPOSITORY", "chuanshuojibi/cpr-jzjc")
+    if api_exists(f"/repos/{repo}/releases/tags/v{current_version}"):
+        return False
+    return api_exists(f"/repos/{repo}/git/ref/tags/v{current_version}")
 
 
 def parse_ver(text):
@@ -150,7 +171,7 @@ def main():
     # Follow the latest stable host release: adapt even when upstream
     # cpr-jzjc targets a host RC ahead of stable (e.g. 2.1.16 -> 3.66-rc
     # while stable is 3.65.0), so the fork always ships for stable.
-    if satisfies(upstream, current_range) and not args.force:
+    if satisfies(upstream, current_range) and not args.force and not release_stuck(current_version):
         print("changed=false")
         print(f"current_version={current_version}")
         print(f"new_version={current_version}")
