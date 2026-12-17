@@ -151,6 +151,41 @@ def write_release_notes(new_version, upstream_version, new_range, sha, dry_run):
         notes.write_text(body, encoding="utf-8")
 
 
+def ensure_fork_release_notes(version, host_version, range_expr, dry_run):
+    """When this fork ships an upstream version adapted to a different
+    (stable) host line, upstream release notes claim the upstream host
+    range and single-arch packaging. Prepend a fork banner so the
+    published notes describe this fork's build. Idempotent."""
+    notes = ROOT / "docs" / "releases" / f"v{version}.md"
+    if not notes.exists():
+        return
+    text = notes.read_text(encoding="utf-8")
+    if "fork 适配说明" in text:
+        return
+    banner = (
+        f"> **fork 适配说明**：本安装包由 chuanshuojibi/cpr-jzjc fork 发布，"
+        f"代码与上游 Victor-Tau/cpr-jzjc v{version} 一致，适配宿主 "
+        f"codex-proxy-rs {host_version} 正式版（清单范围 `{range_expr}`），"
+        f"提供 Linux x86_64 与 ARM64 双架构。下文为上游原始发布说明，"
+        f"其中宿主版本与架构描述以上游发布为准、与本 fork 不同。\n\n"
+    )
+    if not dry_run:
+        notes.write_text(banner + text, encoding="utf-8")
+
+
+def upstream_plugin_version():
+    """Latest Victor-Tau/cpr-jzjc version, or None if unavailable.
+    Used so a host-adaptation patch bump never lands on a version
+    upstream has already released (which would collide on sync)."""
+    try:
+        data = api("/repos/Victor-Tau/cpr-jzjc/contents/plugin.json")
+        import base64
+        manifest = json.loads(base64.b64decode(data["content"]))
+        return parse_ver(manifest["version"])
+    except Exception:
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--force", action="store_true", help="adapt even if upstream is within range")
@@ -172,6 +207,7 @@ def main():
     # cpr-jzjc targets a host RC ahead of stable (e.g. 2.1.16 -> 3.66-rc
     # while stable is 3.65.0), so the fork always ships for stable.
     if satisfies(upstream, current_range) and not args.force and not release_stuck(current_version):
+        ensure_fork_release_notes(current_version, upstream_version, current_range, args.dry_run)
         print("changed=false")
         print(f"current_version={current_version}")
         print(f"new_version={current_version}")
@@ -183,6 +219,12 @@ def main():
     new_range = f">={major}.{minor}.0-rc.0, <{major}.{minor + 1}.0"
     parts = [int(p) for p in current_version.split(".")]
     parts[-1] += 1
+    # Never bump onto a version upstream already released: the next
+    # upstream sync would conflict on every version line. Skip ahead.
+    upstream_plugin = upstream_plugin_version()
+    if upstream_plugin and tuple(parts) <= upstream_plugin:
+        parts = list(upstream_plugin)
+        parts[-1] += 1
     new_version = ".".join(str(p) for p in parts)
 
     # plugin.json: version + host range

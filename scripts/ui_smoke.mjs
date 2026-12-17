@@ -10,6 +10,7 @@ const dist=resolve(root,process.env.UI_DIST||'frontend/dist'),shots=resolve(root
 const fixture=JSON.parse(await readFile(resolve(root,'.cache/ui-fixture.json'),'utf8'))
 // Expected top candidate comes from the fixture: it is whatever lm-detector scored for the mock reply.
 const topScore=fixture.report.rounds[0].score,topModel=topScore.prediction.replace(/[.]/g,'\\.'),topPercent=`${(topScore.probability*100).toFixed(1)}%`.replace('.','\\.')
+fixture.bootstrap.groups.push({id:'group-normal',name:'正常组'})
 fixture.themes=Object.fromEntries(['light','dark'].map(name=>[name,createThemeVars(createTheme({scheme:name}).tokens)]))
 const browser=await chromium.launch({headless:true,args:['--no-sandbox']})
 try {
@@ -30,7 +31,7 @@ try {
         const offset=Number(new URLSearchParams(input.query).get('pageOffset')||0),end=Math.min(offset+13,f.accounts.length)
         result={accounts:f.accounts.slice(offset,end),nextOffset:null,pagination:{field:'accounts',snapshot:'ui-accounts',nextOffset:end<f.accounts.length?end:null}}
       }
-      else if(input.path==='api/progress'){const revision='ui:'+f.revision,changed=new URLSearchParams(input.query).get('since')!==revision;result={revision,changed,jobs:changed?b.jobs:null,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}}
+      else if(input.path==='api/progress'){const revision='ui:'+f.revision,changed=new URLSearchParams(input.query).get('since')!==revision;result={revision,changed,dispatchReady:f.dispatchReady,jobs:changed?b.jobs:null,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}}
       else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}
       else if(input.path==='api/report')result=f.report
       else if(input.path==='api/models')result={models:['gpt-6.1-sol','gpt-5.6-luna']}
@@ -38,6 +39,7 @@ try {
       else if(input.path==='api/config/preview')result={config:JSON.parse(input.body).config}
       else if(input.path==='api/delete'){const data=JSON.parse(input.body),ids=data.ids||[data.id];let skipped=0;b.jobs=b.jobs.filter(j=>{if(!ids.includes(j.id))return true;if(['queued','running'].includes(j.status)){skipped++;return true}return false});result={deleted:ids.length-skipped,skipped}}
       else if(input.path==='api/retry-group'){f.report.groupState=b.jobs[0].groupState='moved';f.report.groupError=null;f.report.message=b.jobs[0].message='已确认降智；已关闭账户调度；已移入指定分组';f.revision++}
+      else if(input.path==='api/dispatch' && f.dispatchReady)await new Promise(resolve=>{window.finishDispatch=resolve})
       else if(input.path==='api/submit')result={submitted:['ui-test']}
       else if(input.path==='api/banks/check'){b.banks.update.available={...b.banks.active,commit:'b'.repeat(40),hash:'c'.repeat(64)};b.banks.update.added=['new-model'];b.banks.update.checkedAt=Date.now();result=b.banks}
       else if(input.path==='api/banks/apply'){b.banks.previous=b.banks.active;b.banks.active=b.banks.update.available;b.banks.update.available=null;result=b.banks}
@@ -57,6 +59,37 @@ try {
   assert.equal(await page.getByText('未命中降智规则',{exact:true}).count(),0)
   assert.match(await page.getByLabel('每页条数',{exact:true}).innerText(),/100 条\/页/)
   assert.equal(await page.locator('tbody .identity b').count(),fixture.accounts.length)
+  assert.equal(await page.locator('.app-title, .app-mark').count(),0)
+  const planBadges=page.locator('tbody .plan-pill')
+  const originalPlans=await planBadges.allTextContents()
+  const checkPlanColors=async()=>{
+    const colors=await planBadges.evaluateAll(nodes=>Object.fromEntries(nodes.map(n=>[n.textContent,getComputedStyle(n).backgroundColor])))
+    assert.equal(new Set(Object.values(colors)).size,4)
+    for(const [plan,color] of [['team','orange'],['plus','blue'],['free','cyan']]) {
+      const expected=await page.evaluate(color=>{
+        const el=document.createElement('span')
+        el.style.backgroundColor='var(--z-color-'+color+'-container-strong)'
+        document.body.append(el)
+        const value=getComputedStyle(el).backgroundColor
+        el.remove()
+        return value
+      },color)
+      assert.equal(colors[plan],expected)
+    }
+  }
+  await checkPlanColors()
+  const sortBy=label=>page.locator('.account-table th button').filter({hasText:label}).click()
+  await sortBy('订阅')
+  assert.deepEqual([...new Set(await planBadges.allTextContents())],['team','free','plus','pro'])
+  await sortBy('订阅')
+  assert.deepEqual([...new Set(await planBadges.allTextContents())],['pro','plus','free','team'])
+  await sortBy('订阅')
+  assert.deepEqual(await planBadges.allTextContents(),originalPlans)
+  await sortBy('分组')
+  const groupLabels=await page.locator('tbody .tag-list').allTextContents()
+  assert.deepEqual(groupLabels,[...groupLabels].sort(new Intl.Collator('zh-CN').compare))
+  await sortBy('分组')
+  await sortBy('分组')
   // A finished verdict is a single pill; a message that only repeats it is hidden.
   const testedRow=page.locator('tbody tr').filter({hasText:'user@example.com'})
   assert.equal(await testedRow.getByText('未降智',{exact:true}).count(),1)
@@ -218,7 +251,8 @@ try {
   await page.getByRole('dialog',{name:'开始账户检测',exact:true}).getByText('user@example.com',{exact:true}).waitFor()
   await page.screenshot({path:resolve(shots,'confirm.png'),animations:'disabled'})
   await page.getByRole('button',{name:'加入检测队列',exact:true}).click()
-  await page.getByText('检测已加入后台队列，离开页面后仍会继续。').waitFor()
+  await page.getByText('检测任务已保存，已请求立即执行。').waitFor()
+  assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>['api/submit','api/dispatch'].includes(c.path)).map(c=>[c.method,c.path])),[['POST','api/submit'],['POST','api/dispatch']])
   assert.equal(await page.evaluate(()=>window.__randomUuidFallback),true)
   await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('')
   await page.screenshot({path:resolve(shots,'accounts.png'),fullPage:true})
@@ -235,18 +269,38 @@ try {
     await page.keyboard.press('Escape')
     await page.getByRole('listbox').waitFor({state:'hidden'})
   }
+  const sections = {request:'检测请求',rules:'判定与复测',actions:'降智处理',trigger:'日志触发',schedule:'定时检测',bank:'指纹库',backup:'配置备份'}
+  async function selectSection(key) {
+    const nav=page.getByRole('navigation',{name:'参数分区'})
+    await nav.getByRole('button',{name:sections[key],exact:true}).click()
+    assert.equal(await nav.locator('[aria-current]').innerText(),sections[key])
+    const panel=page.locator('.section-list > section:visible')
+    assert.equal(await panel.count(),1)
+    assert.ok(await panel.evaluate((el,key)=>el.classList.contains(key) && el===document.activeElement &&
+      el.getBoundingClientRect().top >= document.querySelector('.savebar').getBoundingClientRect().bottom,key),key)
+  }
+  await page.locator('section.request').waitFor()
+  await selectSection('trigger')
   await toggleOptions('日志触发订阅筛选',['team','free'])
   await toggleOptions('日志触发分组筛选',['测试组','降智隔离组'])
+  await toggleOptions('检测前移入待测试分组',['测试组'])
+  await page.getByText('待测试分组将',{exact:false}).waitFor()
+  await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
+  await toggleOptions('正常分组',['正常组'])
+  await selectSection('schedule')
   await toggleOptions('定时订阅筛选',['plus','pro'])
   await toggleOptions('定时分组筛选',['未分组','测试组'])
+  await selectSection('rules')
   for(const [label,value] of [['低置信度复测阈值（%）','20'],['降智判定阈值（%）','90'],['连续确认轮数','1'],['低置信度额外复测次数','1'],['失败后重试（次）','4'],['复测与失败重试间隔（秒）','10']]) {
     assert.equal(await page.getByRole('spinbutton',{name:new RegExp('^'+label.replace(/[()%]/g,'\\$&'))}).inputValue(),value)
   }
   await page.getByText('每账号保留检测记录数',{exact:false}).waitFor()
+  await selectSection('actions')
   await page.getByLabel('确认降智后自动关闭该账户调度',{exact:true}).locator('..').click()
   await page.getByLabel('确认降智后移入指定分组',{exact:true}).locator('..').click()
   await page.getByLabel('降智目标分组',{exact:true}).click()
   await page.getByRole('option',{name:'降智隔离组',exact:true}).click()
+  await selectSection('request')
   const timeout=page.getByRole('spinbutton',{name:/^单次请求超时（秒）/})
   assert.equal(await timeout.inputValue(),'120')
   assert.equal(await timeout.getAttribute('max'),null)
@@ -254,12 +308,14 @@ try {
   assert.equal(await parallel.inputValue(),'4')
   assert.equal(await parallel.getAttribute('min'),'1')
   assert.equal(await parallel.getAttribute('max'),'16')
+  await selectSection('rules')
   const failureRetries=page.getByRole('spinbutton',{name:'失败后重试（次）',exact:true})
   assert.equal(await failureRetries.getAttribute('min'),'0')
   assert.equal(await failureRetries.getAttribute('max'),'99')
   await failureRetries.fill('99')
   await page.getByLabel('请求被拒绝后的处理',{exact:true}).click()
   await page.getByRole('option',{name:'停止该账户调度',exact:true}).click()
+  await selectSection('request')
   await timeout.fill('3600')
   await page.getByRole('textbox',{name:'请求模型',exact:true}).fill('custom-request-model')
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
@@ -269,15 +325,20 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.failureRetries),99)
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestRejectedAction),'disable')
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPlans),['team','free'])
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerAutoRestore),true)
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.normalGroupId),'group-normal')
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPendingGroupId),'group-test')
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerGroups),['group-test','group-degraded'])
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedule.filter.groups),['__ungrouped__','group-test'])
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedule.filter.plans),['plus','pro'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.schedule.filter.plan),'')
   await timeout.fill('0')
+  await selectSection('rules')
   await failureRetries.fill('0')
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.timeoutSeconds===0)
   assert.equal(await failureRetries.inputValue(),'0')
+  await selectSection('request')
   await timeout.fill('120')
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.timeoutSeconds===120)
@@ -286,6 +347,7 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.targetGroupId),'group-degraded')
   // Download saved values even while the form has unsaved edits.
   await page.getByRole('textbox',{name:'请求模型',exact:true}).fill('unsaved-model')
+  await selectSection('backup')
   const [download]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'导出配置',exact:true}).click()])
   assert.equal(download.suggestedFilename(),'modeltrace-health-config.json')
   const backup=JSON.parse(await readFile(await download.path(),'utf8'))
@@ -305,13 +367,18 @@ try {
   backup.config.requestModel='restored-model';backup.config.confirmationRounds=3
   await page.getByLabel('配置文件',{exact:true}).setInputFiles({name:'backup.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(backup))})
   await page.getByText('配置已载入表单，请核对计量 Key、目标分组和定时范围，再保存。',{exact:true}).waitFor()
+  await selectSection('request')
   assert.equal(await page.getByRole('textbox',{name:'请求模型',exact:true}).inputValue(),'restored-model')
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestModel),'custom-request-model')
   assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/config').length),saveCalls)
+  await selectSection('schedule')
   await page.getByLabel('定时分组筛选',{exact:true}).getByText('测试组',{exact:true}).waitFor()
   await toggleOptions('定时分组筛选',['测试组'])
+  await selectSection('rules')
   await page.getByRole('button',{name:'使用默认规则',exact:true}).click()
+  await selectSection('trigger')
   assert.equal(await page.getByRole('textbox',{name:'触发错误码',exact:true}).inputValue(),'server_is_overloaded')
+  await selectSection('rules')
   assert.equal(await page.getByRole('spinbutton',{name:'连续确认轮数',exact:true}).inputValue(),'1')
   assert.equal(await failureRetries.inputValue(),'4')
   await page.getByLabel('请求被拒绝后的处理',{exact:true}).getByText('保留账户调度，下次继续自动检测',{exact:true}).waitFor()
@@ -322,10 +389,13 @@ try {
   assert.deepEqual(restored.schedule.filter.groups,[])
   assert.deepEqual(restored.triggerGroups,[])
   assert.deepEqual(restored.triggerPlans,[])
+  await selectSection('backup')
   await page.getByLabel('配置文件',{exact:true}).setInputFiles({name:'bad.json',mimeType:'application/json',buffer:Buffer.from('{bad')})
   await page.getByRole('alert').waitFor()
   await page.getByRole('button',{name:'关闭错误提示',exact:true}).click()
+  await selectSection('request')
   await page.getByRole('button',{name:'读取',exact:true}).click()
+  await selectSection('bank')
   await page.getByRole('button',{name:'检查更新',exact:true}).click()
   await page.getByRole('button',{name:'下载并应用',exact:true}).click()
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.banks.active.commit),'b'.repeat(40))
@@ -352,6 +422,18 @@ try {
   await reportDialog.getByRole('button',{name:'收起',exact:true}).click()
   await page.screenshot({path:resolve(shots,'report.png'),fullPage:true,animations:'disabled'})
   await page.keyboard.press('Escape')
+  await page.evaluate(()=>{
+    const f=window.__fixture
+    f.originalReport=structuredClone(f.report)
+    f.report.config.reasoningEffort='disabled'
+    f.report.rounds[0].score=null
+    f.report.bankHash=f.report.bankCommit=null
+  })
+  await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportDialog.getByText('旧版检测记录',{exact:true}).waitFor()
+  assert.doesNotMatch(await reportDialog.innerText(),/最高候选|模型排名|置信度|模型概率/)
+  await page.keyboard.press('Escape')
+  await page.evaluate(()=>{window.__fixture.report=window.__fixture.originalReport})
   await page.evaluate(()=>{const r=window.__fixture.report;r.source='manual';delete r.trigger})
   await page.setViewportSize({width:430,height:932})
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
@@ -361,13 +443,38 @@ try {
   assert.equal(await page.locator('p').first().evaluate(el=>getComputedStyle(el).color),
     await page.evaluate(()=>{const el=document.createElement('span');el.style.color='var(--z-color-text-secondary)';document.body.append(el);const color=getComputedStyle(el).color;el.remove();return color}))
   await page.getByRole('button',{name:'保存全部参数',exact:true}).waitFor()
+  await page.setViewportSize({width:375,height:812})
+  for(const key of Object.keys(sections)) {
+    await selectSection(key)
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'settings overflow on phones')
+  }
+  await selectSection('request')
+  await page.setViewportSize({width:430,height:932})
   await page.screenshot({path:resolve(shots,'mobile.png'),fullPage:true})
   await page.getByRole('button',{name:'账户检测',exact:true}).click()
   await assertSelectionVisible()
+  await page.getByLabel('订阅类型筛选',{exact:true}).click()
+  await page.getByRole('option',{name:'全部订阅',exact:true}).click()
+  await page.getByRole('listbox').waitFor({state:'hidden'})
+  await checkPlanColors()
+  await page.getByLabel('账户排序',{exact:true}).click()
+  await page.getByRole('option',{name:'订阅升序',exact:true}).click()
+  assert.equal(await planBadges.first().innerText(),'team')
+  await page.getByLabel('账户排序',{exact:true}).click()
+  await page.getByRole('option',{name:'默认排序',exact:true}).click()
+  const checkMobileWidth = async () => {
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+    assert.ok(await page.locator('tbody .row-actions button').evaluateAll(buttons=>buttons.length>0 && buttons.every(b=>b.getBoundingClientRect().right<=innerWidth && b.getBoundingClientRect().left>=0)))
+  }
+  await checkMobileWidth()
+  await page.setViewportSize({width:375,height:812})
+  await checkMobileWidth()
+  await page.setViewportSize({width:430,height:932})
   await page.screenshot({path:resolve(shots,'mobile-accounts.png'),fullPage:true})
   await page.getByRole('button',{name:'检测历史',exact:true}).click()
   await page.getByRole('button',{name:'报告',exact:true}).first().click()
   await page.getByRole('dialog',{name:'检测报告',exact:true}).waitFor()
+  await checkMobileWidth()
   await page.screenshot({path:resolve(shots,'mobile-report.png'),animations:'disabled'})
   await page.keyboard.press('Escape')
   await page.getByRole('dialog',{name:'检测报告',exact:true}).waitFor({state:'hidden'})
@@ -397,6 +504,7 @@ try {
   await page.getByRole('button',{name:'停止手动队列',exact:true}).waitFor({state:'hidden',timeout:2500})
   // Disabling the schedule must flip the summary to the closed state.
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
+  await selectSection('schedule')
   await page.getByText('开启定时检测',{exact:true}).click()
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedule.enabled===false)
@@ -404,8 +512,6 @@ try {
   await page.locator('.schedule-tile').filter({hasText:'已关闭'}).waitFor()
   assert.doesNotMatch(await page.locator('.schedule-tile').innerText(),/已开启/)
   assert.match(await nextRunText(),/下次检测 —/)
-  await page.getByLabel('订阅类型筛选',{exact:true}).click()
-  await page.getByRole('option',{name:'全部订阅',exact:true}).click()
   await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('user@example.com')
   await page.evaluate(()=>{
     const f=window.__fixture,j=f.bootstrap.jobs[0]
@@ -452,7 +558,7 @@ try {
   await page.getByLabel('选择 user@example.com',{exact:true}).locator('..').click()
   await page.getByRole('button',{name:'检测所选（1）'}).click()
   await page.getByRole('button',{name:'加入检测队列',exact:true}).click()
-  await page.getByText('检测已加入后台队列，离开页面后仍会继续。').waitFor()
+  await page.getByText('检测任务已保存，已请求立即执行。').waitFor()
   await page.getByRole('button',{name:'停止自动队列',exact:true}).click()
   assert.deepEqual(await page.evaluate(()=>JSON.parse(window.__calls.filter(c=>c.path==='api/cancel').at(-1).body)),{source:'schedule'})
   assert.equal(await page.getByRole('button',{name:'停止日志触发队列',exact:true}).count(),0)
@@ -495,6 +601,18 @@ try {
   await page.getByRole('status').filter({hasText:'宿主调用预算超时；等待重试'}).last().waitFor({timeout:2500})
   assert(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/report').length)>reportsBeforeRetry)
   assert.match(await page.getByRole('status').filter({hasText:'宿主调用预算超时；等待重试'}).last().innerText(),/本轮已尝试 1\/5 次/)
+  // A due timer changes no job revision. Polling must still dispatch once
+  // and keep refreshing while that POST is waiting for a model.
+  const dispatchCount=await page.evaluate(()=>{
+    window.__fixture.dispatchReady=true
+    document.dispatchEvent(new Event('visibilitychange'))
+    return window.__calls.filter(c=>c.path==='api/dispatch').length
+  })
+  await page.waitForFunction(()=>!!window.finishDispatch,undefined,{timeout:2500})
+  const pendingPoll=await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/progress').length)
+  await page.waitForFunction(n=>window.__calls.filter(c=>c.path==='api/progress').length>n,pendingPoll,{timeout:2500})
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/dispatch').length),dispatchCount+1)
+  await page.evaluate(()=>{window.__fixture.dispatchReady=false;window.finishDispatch()})
   await page.getByText(`请求记录（${fixture.report.attempts.length+1}）`,{exact:true}).click()
   await page.getByText('耗时 28.0 秒 · 正文 0.5 KB · 流数据 2.0 KB',{exact:false}).waitFor()
   await page.evaluate(()=>{
@@ -570,6 +688,7 @@ try {
   await page.goto('http://plugin.test/host.html')
   const frame=page.frameLocator('iframe')
   await frame.getByRole('button',{name:'参数配置',exact:true}).click()
+  await frame.getByRole('button',{name:'配置备份',exact:true}).click()
   await frame.getByRole('button',{name:'导出配置',exact:true}).click()
   const exported=frame.getByRole('textbox',{name:'导出的配置JSON',exact:true})
   const json=JSON.parse(await exported.inputValue())
@@ -581,5 +700,5 @@ try {
   await assertNoUsage()
   assert.deepEqual(errors,[])
   for(const path of ['api/submit','api/models','api/config','api/banks/check','api/banks/apply','api/banks/rollback','api/report','api/config/preview','api/retry-group'])assert(paths.includes(path),path)
-  console.log(JSON.stringify({ui:'passed',checks:['three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
+  console.log(JSON.stringify({ui:'passed',checks:['settings section navigation and mobile table reflow','immediate dispatch and single-flight retry on unchanged progress','three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
 } finally {await browser.close()}

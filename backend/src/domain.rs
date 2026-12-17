@@ -121,6 +121,9 @@ pub struct Config {
     pub trigger_error_codes: Vec<TriggerCode>,
     pub trigger_plans: Vec<String>,
     pub trigger_groups: Vec<String>,
+    /// Empty keeps the original memberships for log-triggered probes.
+    pub trigger_pending_group_id: String,
+    pub trigger_auto_restore: bool,
     /// Minimum minutes between two log-triggered checks of one account.
     #[serde(default = "default_trigger_cooldown")]
     pub trigger_cooldown_minutes: u32,
@@ -178,6 +181,8 @@ impl Default for Config {
             trigger_error_codes: vec![TriggerCode::Upstream("server_is_overloaded".into())],
             trigger_plans: vec![],
             trigger_groups: vec![],
+            trigger_pending_group_id: String::new(),
+            trigger_auto_restore: false,
             trigger_cooldown_minutes: default_trigger_cooldown(),
             aliases: BTreeMap::new(),
             low_confidence_percent: 20.0,
@@ -202,6 +207,20 @@ impl Default for Config {
     }
 }
 impl Config {
+    /// Only persisted state and imported backups may contain the retired selector.
+    pub fn strip_legacy_mode(value: &mut serde_json::Value) -> bool {
+        let Some(fields) = value.as_object_mut() else {
+            return false;
+        };
+        let retired = match fields.get("detectionMode").and_then(|v| v.as_str()) {
+            Some("fingerprint") => false,
+            Some("effort_injection") => true,
+            _ => return false,
+        };
+        fields.remove("detectionMode");
+        retired
+    }
+
     pub fn validate(&self, model_ids: &[String]) -> Result<(), String> {
         if self.target_group_id.len() > 128
             || self.target_group_id.chars().any(char::is_whitespace)
@@ -209,6 +228,24 @@ impl Config {
             || (self.auto_move_group && self.target_group_id.is_empty())
         {
             return Err("开启降智移组前请选择目标分组".into());
+        }
+        if self.trigger_pending_group_id.len() > 128
+            || self
+                .trigger_pending_group_id
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err("待测试分组无效".into());
+        }
+        if self.trigger_auto_restore
+            && (self.trigger_pending_group_id.is_empty()
+                || self.normal_group_id.is_empty()
+                || self.normal_group_id == self.trigger_pending_group_id
+                || self.normal_group_id == self.target_group_id)
+        {
+            return Err(
+                "自动移回需要选择待测试分组和正常分组，正常分组须与待测试、降智目标分组不同".into(),
+            );
         }
         if self.normal_group_id.len() > 128
             || self
@@ -487,7 +524,8 @@ pub struct Score {
 pub struct Round {
     pub number: u32,
     pub verdict: String,
-    pub score: Score,
+    // Archived non-fingerprint rounds have no ranking.
+    pub score: Option<Score>,
     pub finished_at: u64,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -576,6 +614,8 @@ pub struct Job {
     pub group_state: String,
     #[serde(default)]
     pub group_error: Option<String>,
+    #[serde(default)]
+    pub trigger_group_verified: bool,
     /// Request-log entry that enqueued this job (source `error_code`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TriggerSource>,
@@ -630,6 +670,33 @@ fn no_action() -> String {
     "none".into()
 }
 impl Job {
+    pub fn from_stored(mut value: serde_json::Value, now: u64) -> serde_json::Result<Self> {
+        let retired = value
+            .get_mut("config")
+            .is_some_and(Config::strip_legacy_mode);
+        let mut job: Self = serde_json::from_value(value)?;
+        if retired || job.config.reasoning_effort == "disabled" {
+            if job.active() {
+                job.finish(
+                    "interrupted",
+                    "inconclusive",
+                    "旧版检测已停止，请重新进行模型指纹检测",
+                    now,
+                );
+            }
+            if job.actions_pending() {
+                for state in [&mut job.disable_state, &mut job.group_state] {
+                    if matches!(state.as_str(), "pending" | "attempting") {
+                        *state = "cancelled".into();
+                    }
+                }
+                job.action_message();
+                job.message.push_str("；旧版检测的待处理操作已取消");
+            }
+        }
+        Ok(job)
+    }
+
     pub fn can_disable(&self) -> bool {
         self.verdict == "degraded"
             || (self.status == "failed"
@@ -648,7 +715,15 @@ impl Job {
             .iter()
             .any(|s| ["pending", "attempting"].contains(&s.as_str()))
     }
+    pub fn should_restore_group(&self) -> bool {
+        self.source == "error_code"
+            && self.trigger_group_verified
+            && self.status == "completed"
+            && self.verdict == "no_match"
+            && self.config.trigger_auto_restore
+    }
     pub fn action_message(&mut self) {
+        let restore = self.should_restore_group();
         let mut parts = vec![if self.status == "failed" {
             format!(
                 "检测失败：{}",
@@ -657,6 +732,8 @@ impl Job {
                     .and_then(|a| a.error.as_deref())
                     .unwrap_or("请求被拒绝")
             )
+        } else if restore {
+            "未降智".to_string()
         } else {
             "已确认降智".to_string()
         }];
@@ -670,9 +747,21 @@ impl Job {
             ),
             (
                 &self.group_state,
-                "等待移入指定分组",
-                "已移入指定分组",
-                "移组失败",
+                if restore {
+                    "等待移回正常分组"
+                } else {
+                    "等待移入指定分组"
+                },
+                if restore {
+                    "已移回正常分组"
+                } else {
+                    "已移入指定分组"
+                },
+                if restore {
+                    "移回正常分组失败"
+                } else {
+                    "移组失败"
+                },
                 &self.group_error,
             ),
         ] {
