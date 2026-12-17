@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Adapt this cpr-jzjc fork to the latest zyycn/codex-proxy-rs release.
+"""Adapt this cpr-jzjc fork to the latest zyycn/codex-proxy-rs release
+on the RC channel (prereleases included; user updates host via RC).
 
 Same scheme as the rs-quota-manager / rs-reauth-manager forks: check the
 newest upstream host release against the range declared in plugin.json
@@ -165,7 +166,7 @@ def ensure_fork_release_notes(version, host_version, range_expr, dry_run):
     banner = (
         f"> **fork 适配说明**：本安装包由 chuanshuojibi/cpr-jzjc fork 发布，"
         f"代码与上游 Victor-Tau/cpr-jzjc v{version} 一致，适配宿主 "
-        f"codex-proxy-rs {host_version} 正式版（清单范围 `{range_expr}`），"
+        f"codex-proxy-rs {host_version}（清单范围 `{range_expr}`），"
         f"提供 Linux x86_64 与 ARM64 双架构。下文为上游原始发布说明，"
         f"其中宿主版本与架构描述以上游发布为准、与本 fork 不同。\n\n"
     )
@@ -192,7 +193,16 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="print planned changes, write nothing")
     args = ap.parse_args()
 
-    latest = api(f"/repos/{UPSTREAM}/releases/latest")
+    # RC channel: follow the highest host version including prereleases
+    # (e.g. 3.66.0-rc.4 ahead of stable 3.65.0). When 3.66.0 stable
+    # ships it outranks its RCs and becomes the target automatically;
+    # the engines range (>=M.m.0-rc.0, <M.(m+1).0) already accepts it,
+    # so no re-release is forced by the stable transition itself.
+    releases = api(f"/repos/{UPSTREAM}/releases?per_page=30")
+    def host_key(r):
+        base = parse_ver(r["tag_name"])
+        return (base, 0 if r["prerelease"] else 1)
+    latest = max(releases, key=host_key)
     tag = latest["tag_name"]
     upstream_version = tag.lstrip("v")
     upstream = parse_ver(upstream_version)
@@ -203,9 +213,8 @@ def main():
     current_version = manifest["version"]
     check_three_versions(current_version)
 
-    # Follow the latest stable host release: adapt even when upstream
-    # cpr-jzjc targets a host RC ahead of stable (e.g. 2.1.16 -> 3.66-rc
-    # while stable is 3.65.0), so the fork always ships for stable.
+    # Follow the RC channel host release (see above): adapt whenever
+    # the newest host (RC or stable) falls outside the declared range.
     if satisfies(upstream, current_range) and not args.force and not release_stuck(current_version):
         ensure_fork_release_notes(current_version, upstream_version, current_range, args.dry_run)
         print("changed=false")
