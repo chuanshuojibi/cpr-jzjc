@@ -1,13 +1,13 @@
 [package]
 name = "modeltrace-health"
-version = "2.1.19"
+version = "2.1.20"
 edition = "2024"
 rust-version = "1.99.1"
 license = "MIT"
 publish = false
 
 [dependencies]
-gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "11fe2359ebc75bc03c1ff7227e5ef9c3146d6a29", features = ["io"] }
+gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "78bf2ec46a6deb7a10c8ecc7164683da81134c77", features = ["io"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 tokio = { version = "1.52.3", features = ["io-std", "io-util", "macros", "rt", "sync", "time", "process"] }
