@@ -18,6 +18,7 @@ try {
   const errors=[];page.on('pageerror',e=>errors.push(e.message))
   await page.addInitScript(f=>{
     f.revision=1
+    if(location.search==='?batch')f.bootstrap.config.targetGroupId='group-degraded'
     window.__calls=[];window.__fixture=f
     // RS plugin pages may run outside a secure context where randomUUID is absent.
     try { Object.defineProperty(globalThis.crypto, 'randomUUID', { configurable:true, value:undefined }) } catch {}
@@ -35,11 +36,18 @@ try {
       else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}
       else if(input.path==='api/report')result=f.report
       else if(input.path==='api/models')result={models:['gpt-6.1-sol','gpt-5.6-luna']}
+      else if(input.path==='api/schedules/run'){result={matched:1,submitted:1,busy:0,overlap:0}}
       else if(input.path==='api/config'){const data=JSON.parse(input.body);b.config=data.config;b.configRevision++;result={config:data.config,revision:b.configRevision}}
       else if(input.path==='api/config/preview')result={config:JSON.parse(input.body).config}
       else if(input.path==='api/delete'){const data=JSON.parse(input.body),ids=data.ids||[data.id];let skipped=0;b.jobs=b.jobs.filter(j=>{if(!ids.includes(j.id))return true;if(['queued','running'].includes(j.status)){skipped++;return true}return false});result={deleted:ids.length-skipped,skipped}}
       else if(input.path==='api/retry-group'){f.report.groupState=b.jobs[0].groupState='moved';f.report.groupError=null;f.report.message=b.jobs[0].message='已确认降智；已关闭账户调度；已移入指定分组';f.revision++}
       else if(input.path==='api/dispatch' && f.dispatchReady)await new Promise(resolve=>{window.finishDispatch=resolve})
+      else if(input.path==='api/move-normal'||input.path==='api/move-degraded'){
+        const {accountIds,targetGroupId}=JSON.parse(input.body)
+        if(f.failMove) return {status:400,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify({error:{message:'模拟移组失败'}})).buffer}
+        for(const a of f.accounts)if(accountIds.includes(a.id))a.groups=[b.groups.find(g=>g.id===targetGroupId)]
+        result={movedIds:accountIds}
+      }
       else if(input.path==='api/submit')result={submitted:['ui-test']}
       else if(input.path==='api/banks/check'){b.banks.update.available={...b.banks.active,commit:'b'.repeat(40),hash:'c'.repeat(64)};b.banks.update.added=['new-model'];b.banks.update.checkedAt=Date.now();result=b.banks}
       else if(input.path==='api/banks/apply'){b.banks.previous=b.banks.active;b.banks.active=b.banks.update.available;b.banks.update.available=null;result=b.banks}
@@ -288,9 +296,26 @@ try {
   await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
   await toggleOptions('正常分组',['正常组'])
   await selectSection('schedule')
+  await page.getByRole('button',{name:'编辑',exact:true}).click()
   await toggleOptions('定时订阅筛选',['plus','pro'])
   await toggleOptions('定时分组筛选',['未分组','测试组'])
   await selectSection('rules')
+  const method=page.getByRole('group',{name:'检查方法'})
+  const audio=method.getByRole('button',{name:'音频检测'})
+  const fingerprint=method.getByRole('button',{name:'指纹检测'})
+  assert.equal(await fingerprint.getAttribute('aria-pressed'),'true')
+  await audio.click()
+  assert.equal(await audio.getAttribute('aria-pressed'),'true')
+  assert.equal(await audio.evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(196, 41, 52)')
+  assert.equal(await page.getByText('降智判定规则',{exact:true}).count(),0)
+  assert.equal(await page.getByText('低置信度额外复测次数',{exact:true}).count(),0)
+  await page.getByText('连续确认轮数',{exact:true}).waitFor()
+  await page.screenshot({path:resolve(shots,'audio-settings.png'),fullPage:true})
+  await selectSection('request')
+  await page.getByText('gpt-6.3-astra',{exact:true}).waitFor()
+  assert.equal(await page.getByText('每轮挑战数',{exact:true}).count(),0)
+  await selectSection('rules')
+  await fingerprint.click()
   for(const [label,value] of [['低置信度复测阈值（%）','20'],['降智判定阈值（%）','90'],['连续确认轮数','1'],['低置信度额外复测次数','1'],['失败后重试（次）','4'],['复测与失败重试间隔（秒）','10']]) {
     assert.equal(await page.getByRole('spinbutton',{name:new RegExp('^'+label.replace(/[()%]/g,'\\$&'))}).inputValue(),value)
   }
@@ -329,9 +354,9 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.normalGroupId),'group-normal')
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPendingGroupId),'group-test')
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerGroups),['group-test','group-degraded'])
-  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedule.filter.groups),['__ungrouped__','group-test'])
-  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedule.filter.plans),['plus','pro'])
-  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.schedule.filter.plan),'')
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.groups),['__ungrouped__','group-test'])
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.plans),['plus','pro'])
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.plan),'')
   await timeout.fill('0')
   await selectSection('rules')
   await failureRetries.fill('0')
@@ -357,11 +382,13 @@ try {
   assert.equal(backup.config.requestRejectedAction,'disable')
   assert.deepEqual(backup.config.triggerPlans,['team','free'])
   assert.deepEqual(backup.config.triggerGroups,['group-test','group-degraded'])
-  assert.deepEqual(backup.config.schedule.filter.groups,['__ungrouped__','group-test'])
+  assert.deepEqual(backup.config.schedules[0].schedule.filter.groups,['__ungrouped__','group-test'])
   const saveCalls=await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/config').length)
   // A legacy group appears selected and stays cleared after deselection and save.
   delete backup.config.triggerPlans
   delete backup.config.triggerGroups
+  backup.config.schedule=backup.config.schedules[0].schedule
+  delete backup.config.schedules
   delete backup.config.schedule.filter.groups
   backup.config.schedule.filter.group='group-test'
   backup.config.requestModel='restored-model';backup.config.confirmationRounds=3
@@ -372,6 +399,7 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestModel),'custom-request-model')
   assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/config').length),saveCalls)
   await selectSection('schedule')
+  await page.getByRole('button',{name:'编辑',exact:true}).click()
   await page.getByLabel('定时分组筛选',{exact:true}).getByText('测试组',{exact:true}).waitFor()
   await toggleOptions('定时分组筛选',['测试组'])
   await selectSection('rules')
@@ -385,10 +413,50 @@ try {
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.requestModel==='restored-model')
   const restored=await page.evaluate(()=>window.__fixture.bootstrap.config)
-  assert.equal(restored.schedule.filter.group,'')
-  assert.deepEqual(restored.schedule.filter.groups,[])
+  assert.equal(restored.schedules[0].schedule.filter.group,'')
+  assert.deepEqual(restored.schedules[0].schedule.filter.groups,[])
   assert.deepEqual(restored.triggerGroups,[])
   assert.deepEqual(restored.triggerPlans,[])
+  await selectSection('schedule')
+  await page.getByRole('button',{name:'复制',exact:true}).click()
+  await page.getByRole('textbox',{name:'计划名称'}).fill('隔离组复测')
+  await page.getByLabel('优先级',{exact:true}).fill('10')
+  await page.locator('.plan-tab').filter({hasText:'判定与复测'}).click()
+
+  await page.getByRole('button',{name:'音频检测',exact:true}).click()
+  await page.locator('.plan-tab').filter({hasText:'账户处理'}).click()
+  await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
+  await toggleOptions('正常分组',['正常组'])
+  await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedules?.length===2)
+  const plans=await page.evaluate(()=>window.__fixture.bootstrap.config.schedules)
+  assert.notEqual(plans[0].id,plans[1].id)
+  assert.equal(plans[1].autoRestore,true)
+  assert.equal(plans[1].detection.detectionMethod,'audio')
+  assert.equal(plans[1].detection.normalGroupId,'group-normal')
+  assert.equal(plans[1].priority,10)
+  assert.equal(plans[1].schedule.enabled,false)
+  const copy=page.getByRole('article',{name:'隔离组复测'})
+  await page.screenshot({path:resolve(shots,'schedules.png')})
+  await page.setViewportSize({width:390,height:844})
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth))
+  await page.getByRole('button',{name:'新建计划'}).click()
+  await page.getByRole('textbox',{name:'计划名称'}).fill('新建移动端计划')
+  await page.locator('.plan-tab').filter({hasText:'检测请求'}).click()
+  await page.getByRole('button',{name:'从全局复制检测参数'}).click()
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth))
+  await page.getByRole('button',{name:'返回计划列表'}).click()
+  const mobilePlan=page.getByRole('article',{name:'新建移动端计划'})
+  await mobilePlan.getByText('删除',{exact:true}).click()
+  await mobilePlan.getByText('确认删除',{exact:true}).click()
+  await page.setViewportSize({width:1440,height:1050})
+  await copy.getByText('立即执行',{exact:true}).click()
+  await page.waitForFunction(()=>window.__calls.some(c=>c.path==='api/schedules/run'))
+  await copy.getByText('删除',{exact:true}).click()
+  await copy.getByText('确认删除',{exact:true}).click()
+  await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedules?.length===1)
+
   await selectSection('backup')
   await page.getByLabel('配置文件',{exact:true}).setInputFiles({name:'bad.json',mimeType:'application/json',buffer:Buffer.from('{bad')})
   await page.getByRole('alert').waitFor()
@@ -432,6 +500,18 @@ try {
   await page.getByRole('button',{name:'报告',exact:true}).first().click()
   await reportDialog.getByText('旧版检测记录',{exact:true}).waitFor()
   assert.doesNotMatch(await reportDialog.innerText(),/最高候选|模型排名|置信度|模型概率/)
+  await page.keyboard.press('Escape')
+  await page.evaluate(()=>{
+    const r=window.__fixture.report
+    r.config={...window.__fixture.originalReport.config,detectionMethod:'audio',requestModel:'gpt-6.3-astra'}
+    r.rounds[0].audio='too_short'
+    r.attempts=[{requestId:'req-audio',at:Date.now(),error:null,diagnostics:{audio:'too_short',kind:'audio',receivedBytes:161,elapsedMs:200}}]
+  })
+  await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportDialog.getByText('音频检测依据',{exact:true}).waitFor()
+  await reportDialog.getByText('配置快照与版本',{exact:true}).click()
+  assert.match(await reportDialog.innerText(),/audio_too_short/)
+  assert.doesNotMatch(await reportDialog.innerText(),/旧版检测记录|模型排名|置信度|模型概率/)
   await page.keyboard.press('Escape')
   await page.evaluate(()=>{window.__fixture.report=window.__fixture.originalReport})
   await page.evaluate(()=>{const r=window.__fixture.report;r.source='manual';delete r.trigger})
@@ -505,9 +585,10 @@ try {
   // Disabling the schedule must flip the summary to the closed state.
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
   await selectSection('schedule')
+  await page.getByRole('button',{name:'编辑',exact:true}).click()
   await page.getByText('开启定时检测',{exact:true}).click()
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
-  await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedule.enabled===false)
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedules?.[0]?.schedule.enabled===false)
   await page.getByRole('button',{name:'账户检测',exact:true}).click()
   await page.locator('.schedule-tile').filter({hasText:'已关闭'}).waitFor()
   assert.doesNotMatch(await page.locator('.schedule-tile').innerText(),/已开启/)
@@ -684,6 +765,50 @@ try {
   await page.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,value:false});document.dispatchEvent(new Event('visibilitychange'))})
   await page.waitForFunction(count=>window.__calls.filter(c=>c.path==='api/progress').length>count,paused,{timeout:1500})
   const paths=await page.evaluate(()=>window.__calls.map(c=>c.path))
+  // Batch moves use the selection across pages, including disabled accounts.
+  await page.goto('http://plugin.test/?batch')
+  const batchButton=name=>page.getByRole('button',{name,exact:true})
+  const batchDialog=page.getByRole('dialog',{name:'确认批量移组'})
+  const selectAccount=i=>page.getByLabel(`选择 account-${i}@example.com`,{exact:true}).locator('..').click()
+  const moveCalls=()=>page.evaluate(()=>window.__calls.filter(c=>c.path.startsWith('api/move-')).map(c=>[c.path,JSON.parse(c.body)]))
+  await page.getByLabel('每页条数',{exact:true}).click()
+  await page.getByRole('option',{name:'10 条/页',exact:true}).click()
+  await selectAccount(0)
+  assert.equal(await batchButton('全部移回正常').count(),0)
+  await batchButton('下一页').click()
+  await selectAccount(12)
+  await batchButton('检测所选（1）').waitFor()
+  assert.deepEqual((await page.locator('.list-actions button').allTextContents()).slice(0,3).map(s=>s.trim()),['全部移回正常','全部移入降智','刷新账户'])
+  await page.screenshot({path:resolve(shots,'batch-move.png'),animations:'disabled'})
+  await batchButton('全部移回正常').click()
+  await batchDialog.getByText('测试组',{exact:true}).waitFor()
+  assert.match(await batchDialog.innerText(),/account-0@example.com/)
+  await batchDialog.getByRole('button',{name:'取消',exact:true}).click()
+  assert.deepEqual(await moveCalls(),[])
+  await page.setViewportSize({width:375,height:812})
+  await checkMobileWidth()
+  await batchButton('全部移入降智').click()
+  await batchDialog.getByText('降智隔离组',{exact:true}).waitFor()
+  await batchButton('确认移组').click()
+  await page.getByText('已将 2 个账户移入「降智隔离组」。',{exact:true}).waitFor()
+  assert.deepEqual(await moveCalls(),[['api/move-degraded',{accountIds:['acct-0','acct-12'],targetGroupId:'group-degraded'}]])
+  assert.equal(await batchButton('全部移入降智').count(),0)
+  await page.setViewportSize({width:1440,height:1050})
+  await selectAccount(12)
+  await selectAccount(13)
+  await batchButton('全部移入降智').click()
+  await batchDialog.getByText(/另有 1 个账户/).waitFor()
+  await batchDialog.getByRole('button',{name:'取消',exact:true}).click()
+  await page.evaluate(()=>{window.__fixture.failMove=true})
+  await batchButton('全部移回正常').click()
+  await batchButton('确认移组').click()
+  await page.getByRole('alert').filter({hasText:'模拟移组失败'}).waitFor()
+  await page.evaluate(()=>{window.__fixture.failMove=false})
+  await batchButton('全部移回正常').click()
+  await batchButton('确认移组').click()
+  await page.getByText('已将 2 个账户移入「测试组」。',{exact:true}).waitFor()
+  assert.deepEqual((await moveCalls()).at(-1),['api/move-normal',{accountIds:['acct-12','acct-13'],targetGroupId:'group-test'}])
+  assert.equal(await page.evaluate(()=>window.__fixture.accounts[0].enabled),false)
   // Reproduce RS isolation: opaque origin, scripts allowed, downloads forbidden.
   await page.goto('http://plugin.test/host.html')
   const frame=page.frameLocator('iframe')

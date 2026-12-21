@@ -102,21 +102,24 @@ pub enum DegradeRule {
     TargetMismatch,
 }
 
+/// How an account is checked during a detection round.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectionMethod {
+    /// Use lm-detector challenge responses and the active fingerprint bank.
+    #[default]
+    Fingerprint,
+    /// Check audio support on the fixed Astra model.
+    Audio,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Config {
-    pub request_model: String,
-    pub key_id: String,
-    pub temperature: Option<f64>,
-    pub reasoning_effort: String,
-    pub max_output_tokens: u32,
-    pub timeout_seconds: u64,
-    pub degraded_models: Vec<String>,
-    #[serde(default)]
-    pub degrade_rule: DegradeRule,
-    /// Group used by the "移回正常" action; empty disables it.
-    #[serde(default)]
-    pub normal_group_id: String,
+    #[serde(flatten)]
+    pub detection: DetectionConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedules: Vec<Plan>,
     /// Request-log error codes that should enqueue an immediate detection.
     pub trigger_error_codes: Vec<TriggerCode>,
     pub trigger_plans: Vec<String>,
@@ -127,6 +130,67 @@ pub struct Config {
     /// Minimum minutes between two log-triggered checks of one account.
     #[serde(default = "default_trigger_cooldown")]
     pub trigger_cooldown_minutes: u32,
+    /// Legacy (<1.15) field, kept so old configs and exports still parse.
+    pub retention_days: u32,
+    /// Number of most recent detection records kept for each account.
+    #[serde(default = "default_retention_per_account")]
+    pub retention_per_account: u32,
+    pub schedule: Schedule,
+    pub auto_check_updates: bool,
+    pub update_interval_hours: u32,
+    pub mirror_prefix: String,
+}
+// Retain the flat configuration wire format used by existing backups and reports.
+impl std::ops::Deref for Config {
+    type Target = DetectionConfig;
+    fn deref(&self) -> &DetectionConfig {
+        &self.detection
+    }
+}
+impl std::ops::DerefMut for Config {
+    fn deref_mut(&mut self) -> &mut DetectionConfig {
+        &mut self.detection
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Plan {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub priority: u32,
+    pub schedule: Schedule,
+    pub detection: DetectionConfig,
+    #[serde(default)]
+    pub auto_restore: bool,
+}
+impl Plan {
+    pub fn config(&self) -> Config {
+        Config {
+            detection: self.detection.clone(),
+            schedule: self.schedule.clone(),
+            ..Config::default()
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct DetectionConfig {
+    pub request_model: String,
+    pub key_id: String,
+    pub temperature: Option<f64>,
+    pub reasoning_effort: String,
+    pub max_output_tokens: u32,
+    pub timeout_seconds: u64,
+    pub degraded_models: Vec<String>,
+    #[serde(default)]
+    pub detection_method: DetectionMethod,
+    #[serde(default)]
+    pub degrade_rule: DegradeRule,
+    /// Group used by the "移回正常" action; empty disables it.
+    #[serde(default)]
+    pub normal_group_id: String,
     pub aliases: BTreeMap<String, String>,
     pub low_confidence_percent: f64,
     pub degraded_percent: f64,
@@ -138,15 +202,6 @@ pub struct Config {
     pub auto_disable: bool,
     pub auto_move_group: bool,
     pub target_group_id: String,
-    /// Legacy (<1.15) field, kept so old configs and exports still parse.
-    pub retention_days: u32,
-    /// Number of most recent detection records kept for each account.
-    #[serde(default = "default_retention_per_account")]
-    pub retention_per_account: u32,
-    pub schedule: Schedule,
-    pub auto_check_updates: bool,
-    pub update_interval_hours: u32,
-    pub mirror_prefix: String,
     #[serde(default = "default_max_concurrency")]
     pub max_concurrency: u32,
     /// lm-detector challenges per round (1–3). Three valid replies give a calibrated confidence; fewer give a
@@ -166,7 +221,7 @@ fn default_retention_per_account() -> u32 {
 fn default_trigger_cooldown() -> u32 {
     30
 }
-impl Default for Config {
+impl Default for DetectionConfig {
     fn default() -> Self {
         Self {
             request_model: "gpt-6.1-sol".into(),
@@ -176,14 +231,9 @@ impl Default for Config {
             max_output_tokens: 4096,
             timeout_seconds: 120,
             degraded_models: vec!["gpt-5.6-luna".into()],
+            detection_method: DetectionMethod::Fingerprint,
             degrade_rule: DegradeRule::DegradedModel,
             normal_group_id: String::new(),
-            trigger_error_codes: vec![TriggerCode::Upstream("server_is_overloaded".into())],
-            trigger_plans: vec![],
-            trigger_groups: vec![],
-            trigger_pending_group_id: String::new(),
-            trigger_auto_restore: false,
-            trigger_cooldown_minutes: default_trigger_cooldown(),
             aliases: BTreeMap::new(),
             low_confidence_percent: 20.0,
             degraded_percent: 90.0,
@@ -195,14 +245,28 @@ impl Default for Config {
             auto_disable: false,
             auto_move_group: false,
             target_group_id: String::new(),
+            max_concurrency: 4,
+            challenges_per_round: default_challenges_per_round(),
+        }
+    }
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            detection: DetectionConfig::default(),
+            schedules: vec![],
+            trigger_error_codes: vec![TriggerCode::Upstream("server_is_overloaded".into())],
+            trigger_plans: vec![],
+            trigger_groups: vec![],
+            trigger_pending_group_id: String::new(),
+            trigger_auto_restore: false,
+            trigger_cooldown_minutes: default_trigger_cooldown(),
             retention_days: HISTORY_RETENTION_DAYS,
             retention_per_account: DEFAULT_RETENTION_PER_ACCOUNT,
             schedule: Schedule::default(),
             auto_check_updates: false,
             update_interval_hours: 24,
             mirror_prefix: String::new(),
-            max_concurrency: 4,
-            challenges_per_round: default_challenges_per_round(),
         }
     }
 }
@@ -221,7 +285,57 @@ impl Config {
         retired
     }
 
+    pub fn migrate_schedule(&mut self) {
+        if self.schedules.is_empty() && self.schedule != Schedule::default() {
+            self.schedules.push(Plan {
+                id: "legacy".into(),
+                name: "默认定时计划".into(),
+                priority: 0,
+                schedule: std::mem::take(&mut self.schedule),
+                detection: self.detection.clone(),
+                auto_restore: false,
+            });
+        }
+    }
     pub fn validate(&self, model_ids: &[String]) -> Result<(), String> {
+        self.validate_single(model_ids)?;
+        if !self.schedules.is_empty() && self.schedule != Schedule::default() {
+            return Err("不能同时提交旧计划与多计划".into());
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for p in &self.schedules {
+            if p.id.is_empty()
+                || p.id.len() > 64
+                || !p
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                || !ids.insert(&p.id)
+            {
+                return Err("定时计划 ID 无效或重复".into());
+            }
+            if p.name.trim().is_empty()
+                || p.name.chars().count() > 64
+                || p.name.chars().any(char::is_control)
+            {
+                return Err("计划名称应为 1–64 个字符".into());
+            }
+            if p.auto_restore
+                && (p.detection.normal_group_id.is_empty()
+                    || p.detection.normal_group_id == p.detection.target_group_id)
+            {
+                return Err(format!(
+                    "{}：自动移回需要选择不同于降智目标的正常分组",
+                    p.name
+                ));
+            }
+            p.config()
+                .validate_single(model_ids)
+                .map_err(|e| format!("{}：{e}", p.name))?;
+        }
+        Ok(())
+    }
+    fn validate_single(&self, model_ids: &[String]) -> Result<(), String> {
         if self.target_group_id.len() > 128
             || self.target_group_id.chars().any(char::is_whitespace)
             || self.target_group_id.chars().any(char::is_control)
@@ -301,7 +415,9 @@ impl Config {
         if !(1..=16).contains(&self.max_concurrency) {
             return Err("并行检测数须为1至16".into());
         }
-        if (self.degrade_rule == DegradeRule::DegradedModel && self.degraded_models.is_empty())
+        if (self.detection_method == DetectionMethod::Fingerprint
+            && self.degrade_rule == DegradeRule::DegradedModel
+            && self.degraded_models.is_empty())
             || self.degraded_models.len() > 128
             || self.aliases.len() > 64
         {
@@ -316,17 +432,18 @@ impl Config {
             return Err("日志触发冷却时间须为0至1440分钟".into());
         }
         validate_scope("日志触发", &self.trigger_plans, &self.trigger_groups)?;
-        let mut referenced = self.degraded_models.clone();
-        referenced.extend(self.aliases.values().cloned());
-        if let Some(missing) = referenced.iter().find(|m| !model_ids.contains(m)) {
-            return Err(format!("当前指纹库不存在模型：{missing}"));
-        }
-        if self.degrade_rule == DegradeRule::TargetMismatch {
-            let target = self.canonical(&self.request_model);
-            if !model_ids.iter().any(|m| m == target) {
-                return Err(format!(
-                    "按目标模型判定时，请求模型须在当前指纹库内：{target} 不在库中，请在别名中映射到库内模型"
-                ));
+        if self.detection_method == DetectionMethod::Fingerprint {
+            let mut referenced = self.degraded_models.iter().chain(self.aliases.values());
+            if let Some(missing) = referenced.find(|m| !model_ids.contains(m)) {
+                return Err(format!("当前指纹库不存在模型：{missing}"));
+            }
+            if self.degrade_rule == DegradeRule::TargetMismatch {
+                let target = self.canonical(&self.request_model);
+                if !model_ids.iter().any(|m| m == target) {
+                    return Err(format!(
+                        "按目标模型判定时，请求模型须在当前指纹库内：{target} 不在库中，请在别名中映射到库内模型"
+                    ));
+                }
             }
         }
         if self.aliases.keys().any(|k| k.is_empty() || k.len() > 128) {
@@ -519,12 +636,21 @@ pub struct Score {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioSignal {
+    Unsupported,
+    TooShort,
+    Accepted,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Round {
     pub number: u32,
     pub verdict: String,
-    // Archived non-fingerprint rounds have no ranking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioSignal>,
     pub score: Option<Score>,
     pub finished_at: u64,
 }
@@ -548,6 +674,8 @@ pub struct ProbeFailure {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeDiagnostics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioSignal>,
     pub kind: String,
     pub elapsed_ms: u64,
     pub received_bytes: usize,
@@ -579,6 +707,14 @@ pub struct ProbeOutcome {
     pub permanent: bool,
     pub diagnostics: ProbeDiagnostics,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanSnapshot {
+    pub id: String,
+    pub name: String,
+    pub auto_restore: bool,
+    pub original_groups: Vec<String>,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
@@ -586,6 +722,8 @@ pub struct Job {
     pub account_id: String,
     pub account_name: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanSnapshot>,
     pub status: String,
     pub verdict: String,
     pub message: String,
@@ -716,11 +854,12 @@ impl Job {
             .any(|s| ["pending", "attempting"].contains(&s.as_str()))
     }
     pub fn should_restore_group(&self) -> bool {
-        self.source == "error_code"
+        ((self.source == "error_code"
             && self.trigger_group_verified
+            && self.config.trigger_auto_restore)
+            || (self.source == "schedule" && self.plan.as_ref().is_some_and(|p| p.auto_restore)))
             && self.status == "completed"
             && self.verdict == "no_match"
-            && self.config.trigger_auto_restore
     }
     pub fn action_message(&mut self) {
         let restore = self.should_restore_group();
@@ -801,6 +940,18 @@ impl Job {
     pub fn round_ready(&self) -> bool {
         !self.challenges.is_empty() && self.samples.len() >= self.challenges.len()
     }
+    pub fn confirm_hit(&mut self, hit: bool) -> &'static str {
+        if !hit {
+            self.consecutive = 0;
+            return "no_match";
+        }
+        self.consecutive += 1;
+        if self.consecutive >= self.config.confirmation_rounds {
+            "degraded"
+        } else {
+            "suspected"
+        }
+    }
     pub fn classify(&mut self, score: &Score) -> &'static str {
         // No ranking (not like a model reply / unscorable): retest within the low-confidence budget.
         if score.results.is_empty() || score.prediction.is_empty() {
@@ -821,37 +972,17 @@ impl Job {
         let Some(probability) = score.probability else {
             // Ranking-only round (fewer than three replies): upstream gives no confidence, so the
             // top candidate and the consecutive-round confirmation decide alone.
-            return if degraded_top {
-                self.consecutive += 1;
-                if self.consecutive >= cfg.confirmation_rounds {
-                    "degraded"
-                } else {
-                    "suspected"
-                }
-            } else {
-                self.consecutive = 0;
-                "no_match"
-            };
+            return self.confirm_hit(degraded_top);
         };
         if probability * 100.0 < cfg.low_confidence_percent {
             self.consecutive = 0;
             return "low_confidence";
         }
-        if degraded_top && probability * 100.0 >= cfg.degraded_percent {
-            self.consecutive += 1;
-            if self.consecutive >= cfg.confirmation_rounds {
-                "degraded"
-            } else {
-                "suspected"
-            }
-        } else {
+        if probability * 100.0 < cfg.degraded_percent {
             self.consecutive = 0;
-            if probability * 100.0 < cfg.degraded_percent {
-                "inconclusive"
-            } else {
-                "no_match"
-            }
+            return "inconclusive";
         }
+        self.confirm_hit(degraded_top)
     }
 }
 
@@ -924,12 +1055,18 @@ mod tests {
         assert_eq!(s.probability, Some(0.5));
         assert_eq!(s.results[0].probability, Some(0.5));
         let mut cfg = serde_json::to_value(Config::default()).unwrap();
-        for key in ["challengesPerRound", "degradeRule", "normalGroupId"] {
+        for key in [
+            "challengesPerRound",
+            "degradeRule",
+            "normalGroupId",
+            "detectionMethod",
+        ] {
             cfg.as_object_mut().unwrap().remove(key);
         }
         let cfg = serde_json::from_value::<Config>(cfg).unwrap();
         assert_eq!(cfg.challenges_per_round, 1);
         assert_eq!(cfg.degrade_rule, DegradeRule::DegradedModel);
+        assert_eq!(cfg.detection_method, DetectionMethod::Fingerprint);
         assert!(cfg.normal_group_id.is_empty());
     }
     #[test]
@@ -964,6 +1101,19 @@ mod tests {
         assert!(cfg.validate(&models).is_err());
         cfg.trigger_cooldown_minutes = 0;
         assert!(cfg.validate(&models).is_ok());
+    }
+    #[test]
+    fn audio_detection_does_not_require_fingerprint_models() {
+        let cfg = Config {
+            detection: DetectionConfig {
+                detection_method: DetectionMethod::Audio,
+                degraded_models: vec![],
+                degrade_rule: DegradeRule::TargetMismatch,
+                ..DetectionConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(cfg.validate(&[]).is_ok());
     }
     #[test]
     fn configs_saved_before_trigger_cooldown_get_default() {
