@@ -10,6 +10,7 @@ import { ZPagination } from '@codex-proxy/ui/pagination'
 import { ZDialog } from '@codex-proxy/ui/dialog'
 import { ZEmpty } from '@codex-proxy/ui/empty'
 import { planLabel, planStyle } from './plans'
+import { normalGroups } from './schedules'
 import Settings from './components/Settings.vue'
 import ToastRegion from './components/ToastRegion.vue'
 import { api, active, date, percent, status, statusLabels, verdict } from './api'
@@ -91,7 +92,10 @@ const sortedAccounts = computed(() => {
     .map(item => item.row)
 })
 const visible = computed(() => sortedAccounts.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value))
-const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(config.value?.normalGroupId || config.value?.targetGroupId))
+// Manual move destinations. Only 移回正常 can list several groups.
+const normalTargets = computed(() => config.value ? normalGroups(config.value) : [])
+const degradedTargets = computed(() => config.value?.targetGroupId ? [config.value.targetGroupId] : [])
+const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(normalTargets.value.length || degradedTargets.value.length))
 const pageCandidates = computed(() => visible.value.filter(canSelect))
 const selectedAccounts = computed(() => {
   const ids = new Set(selected.value)
@@ -182,7 +186,7 @@ watch(filtered, a => { page.value=Math.min(page.value,Math.max(1,Math.ceil(a.len
 watch(history, a => { historyPage.value=Math.min(historyPage.value,Math.max(1,Math.ceil(a.length/historySize.value))) })
 watch(() => report.value?.id, () => { showAllModels.value=false })
 
-const columns: TableColumn<Account>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'identity',label:'账户',sortable:true,kind:'identity',minWidth:250},{key:'plan',label:'订阅',sortable:true,kind:'custom',width:90},{key:'groups',label:'分组',sortable:true,kind:'custom',minWidth:140},{key:'status',label:'账户状态',sortable:true,kind:'custom',width:128},{key:'result',label:'检测结果',sortable:true,kind:'custom',minWidth:280},{key:'time',label:'检测时间',sortable:true,kind:'custom',width:150},{key:'actions',label:'操作',kind:'actions',width:304}]
+const columns: TableColumn<Account>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'identity',label:'账户',sortable:true,kind:'identity',minWidth:280},{key:'plan',label:'订阅',sortable:true,kind:'custom',width:84},{key:'groups',label:'分组',sortable:true,kind:'custom',minWidth:110},{key:'status',label:'账户状态',sortable:true,kind:'custom',width:112},{key:'result',label:'检测结果',sortable:true,kind:'custom',minWidth:240},{key:'time',label:'检测时间',sortable:true,kind:'custom',width:196},{key:'actions',label:'操作',kind:'actions',width:276}]
 const mobileSortOptions = [{value:'',label:'默认排序'}, ...columns.filter(c => c.sortable).flatMap(c => [
   { value:c.key, label:c.label + '升序' }, { value:'-' + c.key, label:c.label + '降序' },
 ])]
@@ -190,7 +194,7 @@ const mobileSort = computed({
   get: () => accountSort.value ? (accountSort.value.direction === 'desc' ? '-' : '') + accountSort.value.key : '',
   set: (key: string) => { accountSort.value = key ? {key:key.replace(/^-/, ''), direction:key.startsWith('-') ? 'desc' : 'asc'} : undefined },
 })
-const historyColumns: TableColumn<Job>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'account',label:'账户',kind:'identity',minWidth:230},{key:'result',label:'结论',kind:'custom',minWidth:240},{key:'model',label:'最高候选',kind:'custom',minWidth:200},{key:'createdAt',label:'检测时间',kind:'custom',width:150},{key:'actions',label:'操作',kind:'actions',width:132}]
+const historyColumns: TableColumn<Job>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'account',label:'账户',kind:'identity',minWidth:230},{key:'result',label:'结论',kind:'custom',minWidth:240},{key:'model',label:'最高候选',kind:'custom',minWidth:200},{key:'createdAt',label:'检测时间',kind:'custom',width:196},{key:'actions',label:'操作',kind:'actions',width:132}]
 
 function selectOne(id:string,checked:boolean) { selected.value=checked ? Array.from(new Set([...selected.value,id])) : selected.value.filter(x => x !== id) }
 function selectPage(checked:boolean) { const ids=pageCandidates.value.map(a => a.id); selected.value=checked ? Array.from(new Set([...selected.value,...ids])) : selected.value.filter(id => !ids.includes(id)) }
@@ -230,7 +234,8 @@ function detailText(j: Job | Report) {
   const reason = code != null ? `错误码 · ${code}` : failure?.classification ? `失败分类 · ${failure.classification}` : ''
   return [reason, message].filter(Boolean).join('；')
 }
-const detailClass = (j: Job | Report) => j.status === 'failed' || /失败/.test(j.message || '') ? 'text-danger' : ''
+// A check that failed says nothing about degradation, so it stays out of red.
+const detailClass = (j: Job | Report) => j.status === 'failed' ? 'text-warning' : /失败/.test(j.message || '') ? 'text-danger' : ''
 function diagText(d: Diagnostics) {
   return `耗时 ${(d.elapsedMs/1000).toFixed(1)} 秒${d.outputBytes != null ? ` · 正文 ${(d.outputBytes/1024).toFixed(1)} KB` : ''} · 流数据 ${(d.receivedBytes/1024).toFixed(1)} KB${d.budgetMs != null ? ` · 本次请求窗口 ${(d.budgetMs/1000).toFixed(1)} 秒` : ''}`
 }
@@ -271,7 +276,7 @@ const snapshot = computed(() => {
   const planRows = r.plan ? [
     ['定时计划', r.plan.name], ['计量 Key', c.keyId], ['并行上限', c.maxConcurrency],
     ['确认降智后停用', c.autoDisable?'是':'否'], ['降智移组',c.autoMoveGroup?groupName(c.targetGroupId):'关闭'],
-    ['未降智自动移回', r.plan.autoRestore?groupName(c.normalGroupId):'关闭']
+    ['未降智自动移回', r.plan.autoRestore?groupNames(normalGroups(c)):'关闭']
   ] : []
   if (audioReport.value) return [
     ...planRows,
@@ -408,25 +413,27 @@ async function openDelete(ids:string[]) { await measureVisibleArea(); deleteIds.
 async function removeSelected() { await action(async () => { const ids=deleteIds.value; const r=await api.deleteMany(ids); deleteOpen.value=false; historySelected.value=historySelected.value.filter(id=>!ids.includes(id)); await refreshJobs(); notice.value=`已删除 ${r.deleted} 条检测记录${r.skipped ? `，${r.skipped} 条正在执行或处理操作已跳过` : ''}。` }, 'delete-selected') }
 async function retryDisable(id:string) { await action(async () => { await api.retryDisable(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }, 'retry-disable') }
 const groupName = (id: string) => allGroups.value.find(g => g.id === id)?.name || id
-const inGroup = (a: Account, id: string) => a.groups.length === 1 && a.groups[0]?.id === id
+const groupNames = (ids: string[]) => ids.map(groupName).join('、')
+const inGroups = (a: Account, ids: string[]) => a.groups.length === ids.length && a.groups.every(g => ids.includes(g.id))
+const moveHint = (a: Account, ids: string[]) => `${inGroups(a, ids) ? '已在' : '移入'}「${groupNames(ids)}」`
 const processingAccounts = computed(() => new Set(jobs.value.filter(j => !historyDeletable(j)).map(j => j.accountId)))
-const canMoveGroup = (a: Account, id: string) => a.supported && !busy.value && !inGroup(a, id) && !processingAccounts.value.has(a.id)
+const canMoveGroup = (a: Account, ids: string[]) => a.supported && !busy.value && !inGroups(a, ids) && !processingAccounts.value.has(a.id)
 type MoveGroup = 'normal' | 'degraded'
 const moveOpen = ref(false)
 useVisibleArea(computed(() => confirmOpen.value || reportOpen.value || deleteOpen.value || moveOpen.value || !!error.value || !!notice.value))
-const pendingMove = ref<{ group: MoveGroup; target: string; rows: Account[]; skipped: number }>()
+const pendingMove = ref<{ group: MoveGroup; target: string[]; rows: Account[]; skipped: number }>()
 const moveOptions = computed(() => ([
-  { group: 'normal', label: '全部移回正常', target: config.value?.normalGroupId, setting: '正常分组' },
-  { group: 'degraded', label: '全部移入降智', target: config.value?.targetGroupId, setting: '降智目标分组' },
+  { group: 'normal', label: '全部移回正常', target: normalTargets.value, setting: '正常分组' },
+  { group: 'degraded', label: '全部移入降智', target: degradedTargets.value, setting: '降智目标分组' },
 ] as const).map(option => {
-  const target = option.target || ''
-  const rows = target ? selectedAccounts.value.filter(a => canMoveGroup(a, target)) : []
+  const { target } = option
+  const rows = target.length ? selectedAccounts.value.filter(a => canMoveGroup(a, target)) : []
   return {
-    ...option, target, rows,
-    hint: !target ? `请先在参数配置中选择${option.setting}` : rows.length ? `移入「${groupName(target)}」` : '所选账户已在目标分组或暂不可移组',
+    ...option, rows,
+    hint: !target.length ? `请先在参数配置中选择${option.setting}` : rows.length ? `移入「${groupNames(target)}」` : '所选账户已在目标分组或暂不可移组',
   }
 }))
-async function openMove(group: MoveGroup, target: string, rows: Account[]) {
+async function openMove(group: MoveGroup, target: string[], rows: Account[]) {
   await measureVisibleArea()
   pendingMove.value = { group, target, rows, skipped: selectedAccounts.value.length - rows.length }
   moveOpen.value = true
@@ -456,10 +463,10 @@ async function moveSelected() {
     } catch (e) {
       throw new Error(`${failure} 无法核对移组结果，请刷新账户后确认。${(e as Error).message}`)
     }
-    const verified = new Set(accounts.value.filter(a => updated.has(a.id) && inGroup(a, move.target)).map(a => a.id))
+    const verified = new Set(accounts.value.filter(a => updated.has(a.id) && inGroups(a, move.target)).map(a => a.id))
     selected.value = selected.value.filter(id => !verified.has(id))
     const skipped = move.skipped + submitted - updated.size
-    const summary = `已将 ${verified.size} 个账户移入「${groupName(move.target)}」${skipped ? `，跳过 ${skipped} 个` : ''}。`
+    const summary = `已将 ${verified.size} 个账户移入「${groupNames(move.target)}」${skipped ? `，跳过 ${skipped} 个` : ''}。`
     if (failure || updated.size !== verified.size) {
       error.value = `${summary}${ids.length - submitted + updated.size - verified.size} 个账户未确认移组，请核对后重试。${failure}`
     } else {
@@ -467,12 +474,12 @@ async function moveSelected() {
     }
   }, 'move-selected')
 }
-async function moveAccountGroup(a: Account, group: 'normal' | 'degraded', id: string) {
+async function moveAccountGroup(a: Account, group: 'normal' | 'degraded', ids: string[]) {
   await action(async () => {
     const { moved } = await api.moveAccountGroup(a.id, group)
     await loadAccounts()
     const name = a.email || a.name
-    notice.value = moved ? `已将 ${name} 移入「${groupName(id)}」。` : `${name} 已在「${groupName(id)}」。`
+    notice.value = moved ? `已将 ${name} 移入「${groupNames(ids)}」。` : `${name} 已在「${groupNames(ids)}」。`
   }, `move:${a.id}:${group}`)
 }
 async function retryGroup(id:string) { await action(async () => { await api.retryGroup(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }, 'retry-group') }
@@ -522,7 +529,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
         <div class="ov-tile ov-status schedule-tile" :class="autoEnabled ? 'tone-success' : ''">
           <span class="ov-head"><span class="ov-icon"><CalendarClock :size="15" /></span><span class="ov-label">定时检测</span><span v-if="autoEnabled" class="pill dot tone-success">已开启</span></span>
           <span class="ov-value ov-text" :class="{ off: !autoEnabled }" :title="autoTitle"><span v-if="firstLoad" class="skeleton wide" aria-hidden="true" /><template v-else>{{ autoPeriod }}</template></span>
-          <span class="ov-foot next-run" :title="nextRun != null ? `下次自动检测：${date(nextRun)}` : '当前没有待执行的自动检测'">下次检测 <span v-if="firstPlan" class="plan-next-name" :title="firstPlan.name">{{ firstPlan.name }}</span> <b>{{ runWhen }}</b></span>
+          <span class="ov-foot next-run" :title="nextRun != null ? `下次自动检测：${date(nextRun)}` : '当前没有待执行的自动检测'"><span>下次检测 <b>{{ runWhen }}</b></span><span v-if="firstPlan" class="plan-next-name" :title="firstPlan.name">{{ firstPlan.name }}</span></span>
           <span v-if="scheduleError" class="ov-foot text-warning" :title="scheduleError">{{ scheduleError }}</span>
         </div>
         <div class="ov-tile ov-status trigger-tile" :class="`tone-${triggerTone}`">
@@ -531,7 +538,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <span class="ov-value ov-codes" title="请求日志出现这些错误码时自动检测对应账户"><span v-for="c in errorTrigger.codes" :key="c" class="code-chip mono">{{ c }}</span></span>
             <span v-if="errorTrigger.error" class="ov-foot text-warning" :title="errorTrigger.error"><TriangleAlert :size="12" aria-hidden="true" /> {{ errorTrigger.error }}</span>
             <span v-else class="ov-foot" :title="errorTrigger.checkedAt ? `最近检查：${date(errorTrigger.checkedAt)}` : undefined">{{ errorTrigger.checkedAt ? `最近检查 ${when(errorTrigger.checkedAt)}` : '等待首次检查' }} · 累计触发 <b>{{ errorTrigger.matchedTotal }}</b> 次</span>
-            <span class="ov-foot" :title="errorTrigger.matchedAt ? `最近命中：${errorTrigger.matchedAccount || '—'} · ${errorTrigger.matchedCode} · ${date(errorTrigger.matchedAt)}` : undefined">{{ errorTrigger.matchedAt ? `最近命中 ${errorTrigger.matchedAccount || '—'} · ${errorTrigger.matchedCode} · ${when(errorTrigger.matchedAt)}` : '暂无命中记录' }}</span>
+            <span class="ov-foot last-hit" :title="errorTrigger.matchedAt ? `最近命中：${errorTrigger.matchedAccount || '—'} · ${errorTrigger.matchedCode} · ${date(errorTrigger.matchedAt)}` : undefined"><template v-if="errorTrigger.matchedAt"><span>最近命中</span><span class="hit-account">{{ errorTrigger.matchedAccount || '—' }}</span><span class="hit-code">· {{ errorTrigger.matchedCode }}</span><span>· {{ when(errorTrigger.matchedAt) }}</span></template><template v-else>暂无命中记录</template></span>
           </template>
           <template v-else>
             <span class="ov-value ov-text off">未开启</span>
@@ -581,7 +588,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <ZEmpty v-else :icon="Users" title="暂无账户" description="在 CPR 中添加账户后，会在这里列出可检测的账户。" surface="none" class="table-empty" />
           </template>
           <template #select="{row}"><ZCheckbox :model-value="selected.includes(row.id)" :disabled="busy || (!selected.includes(row.id) && !canSelect(row))" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
-          <template #identity="{row}"><div class="identity"><span class="avatar" aria-hidden="true">{{ (row.email || row.name || '?').slice(0,1).toUpperCase() }}</span><div><b :title="row.email || row.name">{{ row.email || row.name }}</b><small :title="row.id">{{ row.name }} · {{ row.provider }}</small></div></div></template>
+          <template #identity="{row}"><div class="identity"><span class="avatar" aria-hidden="true">{{ (row.email || row.name || '?').slice(0,1).toUpperCase() }}</span><div><b :title="row.email || row.name">{{ row.email || row.name }}</b><small :title="row.id">{{ row.email && row.name && row.name !== row.email ? `${row.name} · ${row.provider}` : row.provider }}</small></div></div></template>
           <template #plan="{row}"><span class="pill plan-pill" :style="planStyle(row.planType)" :title="row.planType || undefined">{{ row.planType || '未知' }}</span></template>
           <template #groups="{row}"><div class="tag-list"><span v-for="g in row.groups" :key="g.id" class="pill group-pill">{{ g.name }}</span><span v-if="!row.groups.length" class="cell-empty">未分组</span></div></template>
           <template #status="{row}"><span class="pill dot account-status" :class="`tone-${accountTone(row)}`">{{ status(row) }}</span></template>
@@ -590,7 +597,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <div v-else-if="jobOf(row)" class="cell-stack">
               <div class="cell-line">
                 <span class="pill dot" :class="[`tone-${verdictTone(shownVerdict(jobOf(row)!))}`, { pulse: active(jobOf(row)) }]">{{ verdict(shownVerdict(jobOf(row)!)) }}</span>
-                <span v-if="jobOf(row)!.detectionMethod === 'audio'" class="src-pill">音频检测</span>
+                <span v-if="jobOf(row)!.detectionMethod === 'audio'" class="cell-method">音频检测</span>
                 <span v-if="jobOf(row)!.prediction" class="cand-inline" :class="{ 'is-degraded': degradedModels.has(jobOf(row)!.prediction!) }" :title="`最高候选 ${jobOf(row)!.prediction} · ${jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability)}`"><span class="mono">{{ jobOf(row)!.prediction }}</span><b class="tabular">{{ jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability) }}</b></span>
               </div>
               <span v-if="detailText(jobOf(row)!)" class="cell-sub live-progress" :class="detailClass(jobOf(row)!)" role="status" :title="detailText(jobOf(row)!)">{{ detailText(jobOf(row)!) }}</span>
@@ -600,15 +607,15 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <template #time="{row}">
             <div v-if="jobOf(row)" class="cell-stack">
               <time class="cell-time tabular" :title="date(jobOf(row)!.finishedAt || jobOf(row)!.createdAt)">{{ when(jobOf(row)!.finishedAt || jobOf(row)!.createdAt) }}</time>
-              <span class="src-pill detection-source" :class="`src-${jobOf(row)!.source}`">{{ sourceLabel(jobOf(row)!.source, jobOf(row)!.triggerCode, jobOf(row)!.plan?.name) }}</span>
+              <span class="detection-source" :class="`src-${jobOf(row)!.source}`" :title="sourceLabel(jobOf(row)!.source, jobOf(row)!.triggerCode, jobOf(row)!.plan?.name)">{{ sourceLabel(jobOf(row)!.source, jobOf(row)!.triggerCode, jobOf(row)!.plan?.name) }}</span>
             </div>
             <span v-else class="cell-empty">—</span>
           </template>
           <template #actions="{row}">
             <div class="row-actions">
               <ZButton size="small" :disabled="!canDetect(row) || busy" @click="openSubmit([row.id])">检测</ZButton>
-              <ZButton v-if="config?.normalGroupId" size="small" :disabled="!canMoveGroup(row, config.normalGroupId)" :loading="pending===`move:${row.id}:normal`" :title="groupName(config.normalGroupId)" @click="moveAccountGroup(row, 'normal', config.normalGroupId)">移回正常</ZButton>
-              <ZButton v-if="config?.targetGroupId" size="small" :disabled="!canMoveGroup(row, config.targetGroupId)" :loading="pending===`move:${row.id}:degraded`" :title="groupName(config.targetGroupId)" @click="moveAccountGroup(row, 'degraded', config.targetGroupId)">移入降智</ZButton>
+              <ZButton v-if="normalTargets.length" size="small" :disabled="!canMoveGroup(row, normalTargets)" :loading="pending===`move:${row.id}:normal`" :title="moveHint(row, normalTargets)" @click="moveAccountGroup(row, 'normal', normalTargets)">移回正常</ZButton>
+              <ZButton v-if="degradedTargets.length" size="small" :disabled="!canMoveGroup(row, degradedTargets)" :loading="pending===`move:${row.id}:degraded`" :title="moveHint(row, degradedTargets)" @click="moveAccountGroup(row, 'degraded', degradedTargets)">移入降智</ZButton>
               <ZButton v-if="jobOf(row)" size="small" variant="text" :disabled="busy" :loading="pending===`report:${jobOf(row)!.id}`" @click="openReport(jobOf(row)!.id)">报告</ZButton>
             </div>
           </template>
@@ -683,7 +690,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <template #createdAt="{row}">
             <div class="cell-stack">
               <time class="cell-time tabular" :title="date(row.createdAt)">{{ when(row.createdAt) }}</time>
-              <span class="src-pill detection-source" :class="`src-${row.source}`">{{ sourceLabel(row.source, row.triggerCode, row.plan?.name) }}</span>
+              <span class="detection-source" :class="`src-${row.source}`" :title="sourceLabel(row.source, row.triggerCode, row.plan?.name)">{{ sourceLabel(row.source, row.triggerCode, row.plan?.name) }}</span>
             </div>
           </template>
           <template #actions="{row}"><div class="row-actions"><ZButton size="small" variant="text" :disabled="busy" :loading="pending===`report:${row.id}`" @click="openReport(row.id)">报告</ZButton><ZButton v-if="active(row)" size="small" variant="text" :disabled="busy" :loading="pending===`cancel:${row.id}`" @click="cancel(row.id)">取消</ZButton><ZButton v-else size="small" variant="text" class="row-delete" :disabled="busy || !historyDeletable(row)" :loading="pending===`delete:${row.id}`" @click="remove(row.id)">删除</ZButton></div></template>
@@ -694,7 +701,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
 
     <ZDialog v-model="moveOpen" title="确认批量移组" width="32rem" :close-on-click-modal="!busy">
       <div v-if="pendingMove" class="dlg">
-        <p class="dlg-lead">将已选的 <b>{{ pendingMove.rows.length }}</b> 个账户移入「<b>{{ groupName(pendingMove.target) }}</b>」。</p>
+        <p class="dlg-lead">将已选的 <b>{{ pendingMove.rows.length }}</b> 个账户移入「<b>{{ groupNames(pendingMove.target) }}</b>」。</p>
         <div class="dlg-accounts">
           <span v-for="a in pendingMove.rows.slice(0, 6)" :key="a.id" class="pill group-pill">{{ a.email || a.name }}</span>
           <span v-if="pendingMove.rows.length > 6" class="pill tone-neutral">另 {{ pendingMove.rows.length - 6 }} 个</span>
@@ -772,7 +779,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <div class="rpt-trigger-head"><Zap :size="15" aria-hidden="true" /><b>触发来源</b><span class="pill tone-warning trigger-code">{{ typeof report.trigger.code === 'number' ? `HTTP ${report.trigger.code}` : report.trigger.code }}</span><span class="rpt-trigger-time" :title="date(report.trigger.observedAt)">{{ when(report.trigger.observedAt) }}观察到</span></div>
           <dl class="rpt-kv">
             <div v-if="report.triggerGroupVerified"><dt>检测前已移入</dt><dd>{{ groupName(report.config.triggerPendingGroupId) }}</dd></div>
-            <div v-if="report.verdict==='no_match' && report.groupState==='moved'"><dt>已移回</dt><dd>{{ groupName(report.config.normalGroupId) }}</dd></div>
+            <div v-if="report.verdict==='no_match' && report.groupState==='moved'"><dt>已移回</dt><dd>{{ groupNames(normalGroups(report.config)) }}</dd></div>
             <div><dt>请求 ID</dt><dd class="mono selectable">{{ report.trigger.requestId || '—' }}</dd></div>
             <div v-if="report.trigger.message"><dt>错误信息</dt><dd>{{ report.trigger.message }}</dd></div>
           </dl>

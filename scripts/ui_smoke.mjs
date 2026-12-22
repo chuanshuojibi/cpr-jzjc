@@ -43,9 +43,9 @@ try {
       else if(input.path==='api/retry-group'){f.report.groupState=b.jobs[0].groupState='moved';f.report.groupError=null;f.report.message=b.jobs[0].message='已确认降智；已关闭账户调度；已移入指定分组';f.revision++}
       else if(input.path==='api/dispatch' && f.dispatchReady)await new Promise(resolve=>{window.finishDispatch=resolve})
       else if(input.path==='api/move-normal'||input.path==='api/move-degraded'){
-        const {accountIds,targetGroupId}=JSON.parse(input.body)
+        const {accountIds,targetGroupIds}=JSON.parse(input.body)
         if(f.failMove) return {status:400,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify({error:{message:'模拟移组失败'}})).buffer}
-        for(const a of f.accounts)if(accountIds.includes(a.id))a.groups=[b.groups.find(g=>g.id===targetGroupId)]
+        for(const a of f.accounts)if(accountIds.includes(a.id))a.groups=targetGroupIds.map(id=>b.groups.find(g=>g.id===id))
         result={movedIds:accountIds}
       }
       else if(input.path==='api/submit')result={submitted:['ui-test']}
@@ -119,6 +119,19 @@ try {
   const triggerText=(await page.locator('.trigger-tile').innerText()).replace(/\s+/g,' ')
   assert.match(triggerText,/监听中/);assert.match(triggerText,/503 429/);assert.match(triggerText,/最近检查 刚刚/)
   assert.match(triggerText,/最近命中 user@example\.com · 503 · 3 分钟前/)
+  // Long accounts and codes shorten themselves; the time of the last hit stays readable at every width.
+  await page.evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{matchedAccount:'a-very-long-account-name+alias@example.com',matchedCode:'server_is_overloaded'});document.dispatchEvent(new Event('visibilitychange'))})
+  await page.locator('.last-hit').filter({hasText:'server_is_overloaded'}).waitFor({timeout:2500})
+  for(const width of [1440,1100,390]) {
+    await page.setViewportSize({width,height:1050})
+    assert.ok(await page.locator('.last-hit').evaluate(el=>{
+      const line=el.getBoundingClientRect(),time=el.lastElementChild.getBoundingClientRect(),code=el.querySelector('.hit-code').getBoundingClientRect()
+      return time.width>0 && time.right<=line.right+1 && code.width>=40 && line.height<=60
+    }),`last trigger hit is clipped at ${width}px`)
+  }
+  await page.setViewportSize({width:1440,height:1050})
+  await page.evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{matchedAccount:'user@example.com',matchedCode:503});document.dispatchEvent(new Event('visibilitychange'))})
+  await page.locator('.last-hit').filter({hasText:'user@example.com'}).waitFor({timeout:2500})
   await page.evaluate(()=>{window.__fixture.bootstrap.errorTrigger.error='读取请求错误日志失败：模拟错误';document.dispatchEvent(new Event('visibilitychange'))})
   await page.locator('.trigger-tile .text-warning').filter({hasText:'读取请求错误日志失败：模拟错误'}).waitFor({timeout:2500})
   assert.match(await page.locator('.trigger-tile').getAttribute('class'),/\btone-warning\b/)
@@ -297,7 +310,8 @@ try {
   await toggleOptions('检测前移入待测试分组',['测试组'])
   await page.getByText('待测试分组将',{exact:false}).waitFor()
   await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
-  await toggleOptions('正常分组',['正常组'])
+  // The setting is a multi-select: drop the fixture's 测试组, which is also the pending group.
+  await toggleOptions('正常分组',['测试组','正常组'])
   await selectSection('schedule')
   await page.getByRole('button',{name:'编辑',exact:true}).click()
   await toggleOptions('定时订阅筛选',['plus','pro'])
@@ -354,7 +368,7 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestRejectedAction),'disable')
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPlans),['team','free'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerAutoRestore),true)
-  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.normalGroupId),'group-normal')
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.normalGroupIds),['group-normal'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPendingGroupId),'group-test')
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerGroups),['group-test','group-degraded'])
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.groups),['__ungrouped__','group-test'])
@@ -429,14 +443,14 @@ try {
   await page.getByRole('button',{name:'音频检测',exact:true}).click()
   await page.locator('.plan-tab').filter({hasText:'账户处理'}).click()
   await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
-  await toggleOptions('正常分组',['正常组'])
+  // The copied plan already carries 正常组; toggling it here would clear it.
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedules?.length===2)
   const plans=await page.evaluate(()=>window.__fixture.bootstrap.config.schedules)
   assert.notEqual(plans[0].id,plans[1].id)
   assert.equal(plans[1].autoRestore,true)
   assert.equal(plans[1].detection.detectionMethod,'audio')
-  assert.equal(plans[1].detection.normalGroupId,'group-normal')
+  assert.deepEqual(plans[1].detection.normalGroupIds,['group-normal'])
   assert.equal(plans[1].priority,10)
   assert.equal(plans[1].schedule.enabled,false)
   const copy=page.getByRole('article',{name:'隔离组复测'})
@@ -628,6 +642,15 @@ try {
   })
   await page.locator('.detection-source').filter({hasText:/^定时$/}).waitFor({timeout:2500})
   await page.screenshot({path:resolve(shots,'detection-source.png'),fullPage:true})
+  // A long schedule name stays on one line inside its cell, with the full text in the tooltip.
+  const setPlan=plan=>page.evaluate(plan=>{const f=window.__fixture;f.bootstrap.jobs.find(j=>j.id==='auto-ui').plan=plan;f.revision++;document.dispatchEvent(new Event('visibilitychange'))},plan)
+  await setPlan({id:'long-plan',name:'名称特别长的正常账号夜间定时测试计划'})
+  const longSource=page.locator('.detection-source').filter({hasText:'名称特别长'})
+  await longSource.waitFor({timeout:2500})
+  assert.equal(await longSource.getAttribute('title'),'定时 · 名称特别长的正常账号夜间定时测试计划')
+  assert.ok(await longSource.evaluate(el=>el.getBoundingClientRect().height<=20 && el.getBoundingClientRect().right<=el.closest('td').getBoundingClientRect().right))
+  await setPlan(null)
+  await page.locator('.detection-source').filter({hasText:/^定时$/}).waitFor({timeout:2500})
   assert.equal(await page.getByRole('button',{name:'检测',exact:true}).isDisabled(),true)
   await page.getByRole('button',{name:'停止手动队列',exact:true}).click()
   assert.deepEqual(await page.evaluate(()=>JSON.parse(window.__calls.filter(c=>c.path==='api/cancel').at(-1).body)),{source:'manual'})
@@ -794,7 +817,7 @@ try {
   await batchDialog.getByText('降智隔离组',{exact:true}).waitFor()
   await batchButton('确认移组').click()
   await page.getByText('已将 2 个账户移入「降智隔离组」。',{exact:true}).waitFor()
-  assert.deepEqual(await moveCalls(),[['api/move-degraded',{accountIds:['acct-0','acct-12'],targetGroupId:'group-degraded'}]])
+  assert.deepEqual(await moveCalls(),[['api/move-degraded',{accountIds:['acct-0','acct-12'],targetGroupIds:['group-degraded']}]])
   assert.equal(await batchButton('全部移入降智').count(),0)
   await page.setViewportSize({width:1440,height:1050})
   await selectAccount(12)
@@ -810,7 +833,7 @@ try {
   await batchButton('全部移回正常').click()
   await batchButton('确认移组').click()
   await page.getByText('已将 2 个账户移入「测试组」。',{exact:true}).waitFor()
-  assert.deepEqual((await moveCalls()).at(-1),['api/move-normal',{accountIds:['acct-12','acct-13'],targetGroupId:'group-test'}])
+  assert.deepEqual((await moveCalls()).at(-1),['api/move-normal',{accountIds:['acct-12','acct-13'],targetGroupIds:['group-test']}])
   assert.equal(await page.evaluate(()=>window.__fixture.accounts[0].enabled),false)
   // Reproduce RS isolation: opaque origin, scripts allowed, downloads forbidden.
   await page.goto('http://plugin.test/host.html')
