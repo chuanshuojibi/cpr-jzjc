@@ -490,9 +490,10 @@ impl Manager {
         ids: Vec<String>,
         request: &str,
         source: &str,
+        allow_disabled: bool,
     ) -> Result<Vec<String>, PluginFault> {
         let rows = host::accounts(host).await?;
-        self.submit_from(host, ids, request, source, None, &rows)
+        self.submit_from(host, ids, request, source, None, &rows, allow_disabled)
             .await
     }
     async fn submit_from(
@@ -503,6 +504,7 @@ impl Manager {
         source: &str,
         plan: Option<&Plan>,
         rows: &[Account],
+        allow_disabled: bool,
     ) -> Result<Vec<String>, PluginFault> {
         if request.is_empty() || request.len() > 128 || ids.is_empty() || ids.len() > 500 {
             return Err(fault("提交ID无效，或账户数量不在1至500之间"));
@@ -575,7 +577,7 @@ impl Manager {
                 .iter()
                 .find(|a| a.id == *id)
                 .ok_or_else(|| fault(format!("账户已不存在：{id}")))?;
-            if !a.supported || !a.enabled {
+            if !a.supported || (!a.enabled && !allow_disabled) {
                 return Err(fault(format!("账户未启用或不支持检测：{}", a.name)));
             }
             if self
@@ -640,6 +642,9 @@ impl Manager {
                 disable_error: None,
                 group_state: "none".into(),
                 group_error: None,
+                reauth_notify_state: "none".into(),
+                reauth_notify_error: None,
+                allow_disabled,
                 trigger_group_verified: false,
                 trigger: None,
             };
@@ -968,7 +973,10 @@ impl Manager {
     async fn check_identity(&self, host: &HostClient, i: usize) -> Result<Identity, PluginFault> {
         let j = &self.jobs[i].0;
         let a = host::runtime(host, &j.account_id).await?;
-        if a.account_id != j.account_id || a.provider_id != "openai" || !a.enabled {
+        if a.account_id != j.account_id
+            || a.provider_id != "openai"
+            || (!a.enabled && !j.allow_disabled)
+        {
             return Err(fault("账户不存在、已停用或提供方已变化"));
         }
         let ident = host::identity(&a);
@@ -1200,6 +1208,36 @@ impl Manager {
         self.jobs[i].0.action_message();
         self.save_job(host, i).await
     }
+    async fn notify_reauth_degraded(
+        &mut self,
+        host: &HostClient,
+        i: usize,
+    ) -> Result<(), PluginFault> {
+        let j = &self.jobs[i].0;
+        let plugin_id = if j.config.reauth_plugin_id.is_empty() {
+            "personal.reauth-manager"
+        } else {
+            j.config.reauth_plugin_id.as_str()
+        };
+        let uri = format!("/api/admin/plugins/{plugin_id}/management/api/degrade-event");
+        let payload = json!({
+            "accountId": j.account_id,
+            "sourceJobId": j.id,
+            "detectedAt": j.finished_at.unwrap_or_else(now),
+            "requestId": uuid::Uuid::new_v4().to_string(),
+        });
+        match host::admin(host, "POST", &uri, Some(payload)).await {
+            Ok(_) => {
+                self.jobs[i].0.reauth_notify_state = "sent".into();
+                self.jobs[i].0.reauth_notify_error = None;
+            }
+            Err(err) => {
+                self.jobs[i].0.reauth_notify_state = "failed".into();
+                self.jobs[i].0.reauth_notify_error = Some(err.message);
+            }
+        }
+        self.save_job(host, i).await
+    }
     pub async fn move_group(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
         self.move_group_before(host, i, None).await
     }
@@ -1406,6 +1444,17 @@ impl Manager {
                         .map(|d| d - std::time::Duration::from_millis(500)),
                 )
                 .await?;
+                continue;
+            }
+            if let Some(i) = self
+                .jobs
+                .iter()
+                .position(|(j, _)| j.reauth_notify_state == "pending")
+            {
+                if self.remaining() < std::time::Duration::from_secs(6) {
+                    break;
+                }
+                self.notify_reauth_degraded(host, i).await?;
                 continue;
             }
             if let Some(i) = self
@@ -1770,7 +1819,7 @@ impl Manager {
         for (account_id, (record, code, label)) in candidates {
             let request = format!("request-log-{}", &banks::hash(record.key.as_bytes())[..32]);
             match self
-                .submit(host, vec![account_id], &request, "error_code")
+                .submit(host, vec![account_id], &request, "error_code", false)
                 .await
             {
                 Ok(ids) => {
@@ -1925,6 +1974,9 @@ impl Manager {
                 }
                 if j.config.auto_move_group {
                     j.group_state = "pending".into();
+                }
+                if j.config.notify_reauth_on_degraded {
+                    j.reauth_notify_state = "pending".into();
                 }
                 j.action_message();
             }

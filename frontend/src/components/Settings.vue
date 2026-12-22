@@ -576,6 +576,12 @@ function save() {
             <span class="help option-help">把账户移入目标分组，便于集中隔离与复查。</span>
           </div>
         </div>
+        <div class="option" :class="{ on: cfg.notifyReauthOnDegraded }">
+          <div class="option-main">
+            <ZSwitch v-model="cfg.notifyReauthOnDegraded" label="确认降智后通知 reauth-manager 执行退登冷却" />
+            <span class="help option-help">方案 B 实时通知钩子（需宿主允许跨插件管理路由调用）；同时推荐开启「自动移入降智分组」作为方案 A 信号槽。</span>
+          </div>
+        </div>
       </div>
       <div class="normal-group">
         <span class="field-label">降智目标分组</span>
