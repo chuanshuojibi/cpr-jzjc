@@ -496,6 +496,7 @@ impl Manager {
         self.submit_from(host, ids, request, source, None, &rows, allow_disabled)
             .await
     }
+    #[allow(clippy::too_many_arguments)]
     async fn submit_from(
         &mut self,
         host: &HostClient,
