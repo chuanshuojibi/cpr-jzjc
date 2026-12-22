@@ -5,7 +5,7 @@ export interface Config {
   requestModel: string; keyId: string; temperature: number | null; reasoningEffort: string; maxOutputTokens: number; timeoutSeconds: number;
   degradedModels: string[]; detectionMethod: 'fingerprint' | 'audio'; degradeRule: 'degraded_model' | 'target_mismatch'; normalGroupId: string; aliases: Record<string, string>; lowConfidencePercent: number; degradedPercent: number; confirmationRounds: number;
   triggerErrorCodes: TriggerCode[]; triggerCooldownMinutes: number; triggerPlans: string[]; triggerGroups: string[]; triggerPendingGroupId: string; triggerAutoRestore: boolean;
-  lowConfidenceRetries: number; failureRetries: number; requestRejectedAction: 'continue' | 'disable'; retryDelaySeconds: number; autoDisable: boolean; autoMoveGroup: boolean; targetGroupId: string; retentionDays: number; retentionPerAccount: number;
+  lowConfidenceRetries: number; failureRetries: number; requestRejectedAction: 'continue' | 'disable'; retryDelaySeconds: number; autoDisable: boolean; autoMoveGroup: boolean; notifyReauthOnDegraded: boolean; reauthPluginId: string; targetGroupId: string; retentionDays: number; retentionPerAccount: number;
   schedules?: SchedulePlan[]; skipDetectConfirm?: boolean;
   schedule: { enabled: boolean; kind: string; intervalMinutes: number; time: string; timezone: string; scope: string; accountIds: string[]; filter: Filter };
   autoCheckUpdates: boolean; updateIntervalHours: number; mirrorPrefix: string; maxConcurrency: number; challengesPerRound: number;

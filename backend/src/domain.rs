@@ -205,6 +205,10 @@ pub struct DetectionConfig {
     pub retry_delay_seconds: u32,
     pub auto_disable: bool,
     pub auto_move_group: bool,
+    #[serde(default)]
+    pub notify_reauth_on_degraded: bool,
+    #[serde(default = "default_reauth_plugin_id")]
+    pub reauth_plugin_id: String,
     pub target_group_id: String,
     #[serde(default = "default_max_concurrency")]
     pub max_concurrency: u32,
@@ -224,6 +228,9 @@ fn default_retention_per_account() -> u32 {
 }
 fn default_trigger_cooldown() -> u32 {
     30
+}
+fn default_reauth_plugin_id() -> String {
+    "personal.reauth-manager".into()
 }
 impl Default for DetectionConfig {
     fn default() -> Self {
@@ -248,6 +255,8 @@ impl Default for DetectionConfig {
             retry_delay_seconds: 10,
             auto_disable: false,
             auto_move_group: false,
+            notify_reauth_on_degraded: false,
+            reauth_plugin_id: default_reauth_plugin_id(),
             target_group_id: String::new(),
             max_concurrency: 4,
             challenges_per_round: default_challenges_per_round(),
@@ -757,6 +766,13 @@ pub struct Job {
     pub group_state: String,
     #[serde(default)]
     pub group_error: Option<String>,
+    #[serde(default = "no_action")]
+    pub reauth_notify_state: String,
+    #[serde(default)]
+    pub reauth_notify_error: Option<String>,
+    /// 降智闭环复检：允许检测保持停用的账号（提交方显式 opt-in，默认 false）。
+    #[serde(default)]
+    pub allow_disabled: bool,
     #[serde(default)]
     pub trigger_group_verified: bool,
     /// Request-log entry that enqueued this job (source `error_code`).

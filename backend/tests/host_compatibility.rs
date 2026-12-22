@@ -14,6 +14,7 @@ fn host_manifest_accepts_cpr_368_rc_and_stable() {
         "3.68.0-rc.10000",
         "3.68.0",
         "3.68.0+build.1",
+        "3.68.1",
     ] {
         assert!(
             requirement.matches(&Version::parse(supported).unwrap()),
@@ -25,7 +26,6 @@ fn host_manifest_accepts_cpr_368_rc_and_stable() {
         "3.67.1-rc.2",
         "3.68.0-beta.1",
         "3.68.1-rc.1",
-        "3.68.1",
         "3.69.0",
     ] {
         assert!(

@@ -162,7 +162,7 @@ impl Manager {
         }
         if !ids.is_empty() {
             match self
-                .submit_from(host, ids.clone(), request, "schedule", Some(p), rows)
+                .submit_from(host, ids.clone(), request, "schedule", Some(p), rows, false)
                 .await
             {
                 Ok(jobs) => {
