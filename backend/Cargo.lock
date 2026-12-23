@@ -483,6 +483,7 @@ dependencies = [
  "gateway-plugin-sdk",
  "getrandom",
  "regex",
+ "rustix",
  "ruzstd",
  "semver",
  "serde",

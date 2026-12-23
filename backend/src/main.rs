@@ -5,6 +5,7 @@ mod host;
 mod lmfpd;
 mod management;
 mod manager;
+mod metrics;
 mod progress;
 use gateway_plugin_sdk::{
     CallBudgets, Manifest, PluginFault, Stage,
@@ -147,7 +148,7 @@ async fn handle(
             }
             let total = by_id.len();
             Ok(
-                json!({"version":1,"at":host::now(),"total":total,"items":by_id.into_values().skip(offset).take(100).collect::<Vec<_>>() }),
+                json!({"version":1,"at":host::now(),"metrics":(offset==0).then(metrics::sample),"total":total,"items":by_id.into_values().skip(offset).take(100).collect::<Vec<_>>() }),
             )
         }
         ("GET", "api/bootstrap") => Ok(
