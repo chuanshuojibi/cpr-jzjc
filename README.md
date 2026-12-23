@@ -9,7 +9,7 @@
 
 # CPR 账号降智检测
 
-[![Release](https://img.shields.io/github/v/release/Victor-Tau/cpr-jzjc)](https://github.com/Victor-Tau/cpr-jzjc/releases/latest)
+[![Release](https://img.shields.io/github/v/release/chuanshuojibi/cpr-jzjc)](https://github.com/chuanshuojibi/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CPR 3.68.0 RC / 正式版](https://img.shields.io/badge/CPR-3.68.0_RC_%2F_stable-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.68.0-rc.1)
 
@@ -51,7 +51,7 @@
 | 项目 | 当前发布版本要求 |
 | --- | --- |
 | 插件版本 | **2.6.1** |
-| CPR 宿主 | **3.68.0-rc.N 和 3.68.0 正式版**，使用 3.68.0-rc.1 SDK 构建 |
+| CPR 宿主 | `>=3.68.0-rc.0, <3.69.0`，SDK 提交见 `backend/Cargo.toml` |
 | 平台 | **Linux x86_64 或 ARM64，glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
 | 评分内核 | lm-detector Rust 原生实现，内置参考库与检测器，无需 Python 或额外服务 |
@@ -60,7 +60,7 @@
 
 ### 首次安装
 
-1. 从 [Releases](https://github.com/Victor-Tau/cpr-jzjc/releases/latest) 下载匹配宿主架构的安装包。x86_64 选择 `x86_64-unknown-linux-gnu.tar.gz`，ARM64 选择 `aarch64-unknown-linux-gnu.tar.gz`，可同时下载对应的 `.sha256` 校验文件。
+1. 从 [Releases](https://github.com/chuanshuojibi/cpr-jzjc/releases/latest) 下载匹配宿主架构的安装包。x86_64 选择 `x86_64-unknown-linux-gnu.tar.gz`，ARM64 选择 `aarch64-unknown-linux-gnu.tar.gz`，可同时下载对应的 `.sha256` 校验文件。
 2. 在 CPR 中打开「插件管理 → 安装插件 → 上传包」，上传下载的安装包并启用。
 3. 打开「账号降智检测 → 参数配置」，选择已有计量 Key，确认请求模型及判定规则，点击「保存全部参数」。
 4. 回到「账户检测」，先选择一个账户执行检测，在报告中查看结果，再按需启用批量检测或定时检查。
@@ -73,6 +73,8 @@
 评分在插件进程内完成，首次使用时解码参考库，后续任务可复用已解码的检测器。
 
 ### 更新现有实例
+
+**[2.6.2 变更说明](docs/releases/v2.6.2.md)** · 优化队列筛选、批量选择与小屏布局，页面恢复可见时同步进度。
 
 **[2.6.1 变更说明](docs/releases/v2.6.1.md)** · 优化账户列表与概览卡片，检测来源单行显示，确认降智更醒目。
 

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useJobIndex } from './useJobIndex'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Activity, CalendarClock, ChevronRight, CircleAlert, CircleCheck, History, ListChecks, LoaderCircle, Play, RefreshCw, RotateCcw, ScrollText, Search, SearchX, Settings2, ShieldAlert, Square, TriangleAlert, Users, Zap } from '@lucide/vue'
 import { ZButton } from '@codex-proxy/ui/button'
@@ -53,17 +54,16 @@ const plans = computed(() => [{ value:'',label:'全部订阅' }, ...Array.from(n
 const groups = computed(() => [{ value:'',label:'全部分组' }, {value:'__ungrouped__',label:'未分组'}, ...Array.from(new Map(accounts.value.flatMap(a => a.groups).map(g => [g.id,g])).values()).map(g => ({value:g.id,label:g.name}))])
 const statuses = computed(() => [{value:'',label:'全部账户状态'},{value:'disabled',label:'已停用'},...Array.from(new Set(accounts.value.map(a => a.status))).map(s => ({ value:s,label:statusLabels[s] || s }))])
 const accountTone = (a: Account): Tone => !a.enabled ? 'neutral' : ({ normal:'success', error:'danger', quota_paused:'warning', quota_exhausted:'warning', rate_limited:'warning' } as Record<string,Tone>)[a.status] || 'info'
-const latest = computed(() => { const result = new Map<string, Job>(); for (const job of jobs.value) if (!result.has(job.accountId)) result.set(job.accountId, job); return result })
-const jobOf = (a: Account) => latest.value.get(a.id)
-const manualActive = (a: Account) => jobs.value.some(j => j.accountId === a.id && j.source === 'manual' && active(j))
+const { jobOf, manualActive, inQueue } = useJobIndex(jobs)
+const query = computed(() => search.value.trim().toLowerCase())
 const canDetect = (a: Account) => a.enabled && a.supported && !manualActive(a)
 const filtered = computed(() => accounts.value.filter(a => {
   const j = jobOf(a)
   return (!plan.value || (a.planType || 'unknown') === plan.value)
     && (!state.value || (state.value === 'disabled' ? !a.enabled : a.enabled && a.status === state.value))
     && (!group.value || (group.value === '__ungrouped__' ? !a.groups.length : a.groups.some(g => g.id === group.value)))
-    && (!search.value.trim() || `${a.name} ${a.email || ''} ${a.id}`.toLowerCase().includes(search.value.trim().toLowerCase()))
-    && (!queueOnly.value || jobs.value.some(j => j.accountId === a.id && active(j)))
+    && (!query.value || `${a.name} ${a.email || ''} ${a.id}`.toLowerCase().includes(query.value))
+    && (!queueOnly.value || inQueue(a))
     && (!resultFilter.value || (a.supported ? resultCategory(j) : 'other') === resultFilter.value)
 }))
 const accountSort = ref<TableSort>()
@@ -97,12 +97,10 @@ const normalTargets = computed(() => config.value ? normalGroups(config.value) :
 const degradedTargets = computed(() => config.value?.targetGroupId ? [config.value.targetGroupId] : [])
 const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(normalTargets.value.length || degradedTargets.value.length))
 const pageCandidates = computed(() => visible.value.filter(canSelect))
-const selectedAccounts = computed(() => {
-  const ids = new Set(selected.value)
-  return accounts.value.filter(a => ids.has(a.id))
-})
+const selectedIds = computed(() => new Set(selected.value))
+const selectedAccounts = computed(() => accounts.value.filter(a => selectedIds.value.has(a.id)))
 const chosen = computed(() => selectedAccounts.value.filter(canDetect))
-const allPage = computed(() => pageCandidates.value.length > 0 && pageCandidates.value.every(a => selected.value.includes(a.id)))
+const allPage = computed(() => pageCandidates.value.length > 0 && pageCandidates.value.every(a => selectedIds.value.has(a.id)))
 const activeJobs = computed(() => jobs.value.filter(j => active(j)).length)
 const manualJobs = computed(() => jobs.value.filter(j => j.source === 'manual' && active(j)).length)
 const scheduledJobs = computed(() => jobs.value.filter(j => j.source === 'schedule' && active(j)).length)
@@ -176,7 +174,8 @@ const history = computed(() => jobs.value.filter(j => (!historyPlan.value || j.p
 const historyCounts = computed(() => { const c: Record<string, number> = { degraded:0, no_match:0, other:0 }; for (const j of jobs.value) { const k = resultCategory(j); c[k] = (c[k] ?? 0) + 1 } return c })
 const historyDeletable = (j: Job) => !active(j) && !['pending','attempting'].includes(j.disableState) && !['pending','attempting'].includes(j.groupState)
 const historyCandidates = computed(() => history.value.filter(historyDeletable))
-const selectedHistory = computed(() => jobs.value.filter(j => historySelected.value.includes(j.id) && historyDeletable(j)))
+const historyIds = computed(() => new Set(historySelected.value))
+const selectedHistory = computed(() => jobs.value.filter(j => historyIds.value.has(j.id) && historyDeletable(j)))
 const allHistory = computed(() => historyCandidates.value.length > 0 && historyCandidates.value.every(j => historySelected.value.includes(j.id)))
 const visibleHistory = computed(() => history.value.slice((historyPage.value-1)*historySize.value,historyPage.value*historySize.value))
 const currentRound = computed(() => report.value?.rounds[roundIndex.value])
@@ -351,7 +350,16 @@ async function poll() {
   try { await refreshProgress(); failures=0 } catch(e) { failures++; if (failures>=3) error.value=(e as Error).message }
   finally { polling=false; schedulePoll() }
 }
-function visibilityChanged() { if (document.hidden) {if(timer) clearTimeout(timer)} else {clock.value=Date.now(); schedulePoll(0)} }
+function syncClock() {
+  clearInterval(clockTimer)
+  if (document.hidden) return
+  clock.value = Date.now()
+  clockTimer = setInterval(() => { clock.value = Date.now() }, 1000)
+}
+function visibilityChanged() {
+  syncClock()
+  schedulePoll(0)
+}
 
 async function loadAccounts() { accounts.value=(await api.accounts()).accounts }
 async function action(fn: () => Promise<void>, key = '') { if(busy.value) return; busy.value=true; pending.value=key; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; pending.value=''; schedulePoll(0) } }
@@ -491,7 +499,7 @@ onMounted(() => {
   toolbarObserver = new IntersectionObserver(([entry]) => { scrolled.value = !entry?.isIntersecting })
   toolbarObserver.observe(sentinel.value)
 })
-onMounted(async () => { document.addEventListener('visibilitychange',visibilityChanged); clockTimer=setInterval(()=>{clock.value=Date.now()},1000); await load(); schedulePoll(0) })
+onMounted(async () => { document.addEventListener('visibilitychange',visibilityChanged); syncClock(); await load(); schedulePoll(0) })
 onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clearTimeout(timer); if(clockTimer) clearInterval(clockTimer); document.removeEventListener('visibilitychange',visibilityChanged) })
 </script>
 
@@ -576,8 +584,9 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
         </div></Transition>
         <div class="selection-bar" :class="{ 'has-selection': selectedAccounts.length }">
           <ZCheckbox :model-value="allPage" :disabled="!pageCandidates.length || busy" label="选择当前页" @change="selectPage" />
-          <span class="selection-count">已选 <b>{{ selectedAccounts.length }}</b> 个 · 匹配 <b>{{ filtered.length }}</b> 个</span>
+          <span class="selection-count" role="status">已选 <b>{{ selectedAccounts.length }}</b> 个 · 匹配 <b>{{ filtered.length }}</b> 个</span>
           <ZButton v-if="selected.length" size="small" variant="text" :disabled="busy" @click="selected=[]">清空选择</ZButton>
+          <ZButton v-if="filtersActive && filtered.length" size="small" variant="text" @click="clearFilters">清除筛选</ZButton>
           <ZButton v-if="resultFilter || queueOnly" size="small" variant="text" @click="resultFilter='';queueOnly=false">清除结果筛选</ZButton>
         </div>
         <ZSelect v-model="mobileSort" class="mobile-sort" :options="mobileSortOptions" aria-label="账户排序" />
@@ -587,7 +596,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <ZEmpty v-else-if="accounts.length" :icon="SearchX" title="没有匹配的账户" description="调整搜索词或筛选条件后再试。" surface="none" class="table-empty"><template v-if="filtersActive" #action><ZButton size="small" @click="clearFilters">清除全部筛选</ZButton></template></ZEmpty>
             <ZEmpty v-else :icon="Users" title="暂无账户" description="在 CPR 中添加账户后，会在这里列出可检测的账户。" surface="none" class="table-empty" />
           </template>
-          <template #select="{row}"><ZCheckbox :model-value="selected.includes(row.id)" :disabled="busy || (!selected.includes(row.id) && !canSelect(row))" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
+          <template #select="{row}"><ZCheckbox :model-value="selectedIds.has(row.id)" :disabled="busy || (!selectedIds.has(row.id) && !canSelect(row))" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
           <template #identity="{row}"><div class="identity"><span class="avatar" aria-hidden="true">{{ (row.email || row.name || '?').slice(0,1).toUpperCase() }}</span><div><b :title="row.email || row.name">{{ row.email || row.name }}</b><small :title="row.id">{{ row.email && row.name && row.name !== row.email ? `${row.name} · ${row.provider}` : row.provider }}</small></div></div></template>
           <template #plan="{row}"><span class="pill plan-pill" :style="planStyle(row.planType)" :title="row.planType || undefined">{{ row.planType || '未知' }}</span></template>
           <template #groups="{row}"><div class="tag-list"><span v-for="g in row.groups" :key="g.id" class="pill group-pill">{{ g.name }}</span><span v-if="!row.groups.length" class="cell-empty">未分组</span></div></template>
@@ -661,7 +670,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
         </div>
         <div class="selection-bar" :class="{ 'has-selection': selectedHistory.length }">
           <ZCheckbox :model-value="allHistory" :disabled="!historyCandidates.length || busy" :label="allHistory ? '取消全选' : `全选筛选结果（${historyCandidates.length}）`" @change="selectHistoryAll" />
-          <span class="selection-count">已选 <b>{{ selectedHistory.length }}</b> 条 · 匹配 <b>{{ history.length }}</b> 条</span>
+          <span class="selection-count" role="status">已选 <b>{{ selectedHistory.length }}</b> 条 · 匹配 <b>{{ history.length }}</b> 条</span>
           <ZButton v-if="historySelected.length" size="small" variant="text" @click="historySelected=[]">清空选择</ZButton>
           <ZButton v-if="historyVerdict" size="small" variant="text" @click="historyVerdict=''">清除结论筛选</ZButton>
           <span class="selection-tail"><ZButton type="danger" variant="plain" size="small" :disabled="busy || !selectedHistory.length" @click="openDelete(selectedHistory.map(j=>j.id))">删除所选（{{ selectedHistory.length }}）</ZButton></span>
@@ -671,7 +680,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <ZEmpty v-if="jobs.length && historyFiltersActive" :icon="SearchX" title="没有匹配的检测记录" description="调整搜索词或筛选条件后再试。" surface="none" class="table-empty"><template #action><ZButton size="small" @click="clearHistoryFilters">清除全部筛选</ZButton></template></ZEmpty>
             <ZEmpty v-else :icon="History" title="还没有检测记录" description="在账户检测中选择账户并开始检测后，结果会保存在这里。" surface="none" class="table-empty" />
           </template>
-          <template #select="{row}"><ZCheckbox :model-value="historySelected.includes(row.id)" :disabled="!historyDeletable(row) || busy" :aria-label="`选择 ${row.accountName} 的检测记录 ${date(row.createdAt)}`" @change="checked=>selectHistoryOne(row.id,checked)" /></template>
+          <template #select="{row}"><ZCheckbox :model-value="historyIds.has(row.id)" :disabled="!historyDeletable(row) || busy" :aria-label="`选择 ${row.accountName} 的检测记录 ${date(row.createdAt)}`" @change="checked=>selectHistoryOne(row.id,checked)" /></template>
           <template #account="{row}"><div class="identity"><span class="avatar" aria-hidden="true">{{ (row.accountName || '?').slice(0,1).toUpperCase() }}</span><div><b :title="row.accountName">{{ row.accountName }}</b><small class="mono" :title="row.id">{{ row.accountId }}</small></div></div></template>
           <template #result="{row}">
             <div class="cell-stack">

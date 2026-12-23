@@ -423,3 +423,11 @@
 @media (pointer: coarse) {
   input:not([type=checkbox], [type=radio], [type=range]), textarea, .settings .control { font-size: 16px; }
 }
+
+.selection-count { font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 600px) {
+  .list-filters { width: 100%; min-width: 0; gap: 8px; }
+  .list-filters > .list-search { flex: 1 1 100%; min-width: 0; }
+  .list-filters > [class*="filter"] { min-width: 0; flex: 1 1 42%; }
+  .selection-count { font-size: var(--z-font-size-sm); }
+}

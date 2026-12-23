@@ -2153,7 +2153,14 @@ class Integration(unittest.TestCase):
         self.config(lowConfidencePercent=0,degradedPercent=100)
         identity=self.submit();original=self.host.callback;workers=set()
         def callback(method,p,body):
-            workers.update(Path(f'/proc/{self.host.process.pid}/task/{self.host.process.pid}/children').read_text().split())
+            pid = self.host.process.pid
+            if sys.platform == 'darwin':
+                rows = subprocess.check_output(['ps', '-axo', 'pid=,ppid='], text=True).splitlines()
+                processes = dict(row.split() for row in rows)
+                self.assertIn(str(pid), processes)
+                workers.update(child for child, parent in processes.items() if parent == str(pid))
+            else:
+                workers.update(Path(f'/proc/{pid}/task/{pid}/children').read_text().split())
             if method=='host.model.stream_read':
                 return model_events({'type':'response.completed','response':{'output':[{'content':[{'type':'output_text','text':'1,2,3'}]}]}},end=True)
             return original(method,p,body)
