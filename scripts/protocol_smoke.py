@@ -318,6 +318,17 @@ class Integration(unittest.TestCase):
         cfg=dict(degradedModels=[m['id'] for m in json.loads(self.host.bank)['models']],lowConfidencePercent=0,degradedPercent=0)
         cfg.update(overrides);return self.config(**cfg)
 
+    def test_ops_summary(self):
+        self.config()
+        self.submit()
+        data=self.host.request('api/ops-summary?offset=0')
+        self.assertEqual(data['version'],1)
+        self.assertEqual(data['total'],1)
+        self.assertEqual(data['items'][0]['id'],'acct-test')
+        self.assertTrue(data['items'][0]['busy'])
+        self.assertTrue(set(data['items'][0]) <= {'id','created','busy','result','method','status','verdict','at'})
+        self.assertEqual(self.host.request('api/ops-summary?offset=1')['items'],[])
+
     def test_defaults_and_saved_v13_config_survive_upgrade(self):
         fresh=self.host.request('api/bootstrap')['config']
         self.assertEqual([fresh[k] for k in ['lowConfidencePercent','degradedPercent','confirmationRounds','lowConfidenceRetries','retryDelaySeconds','retentionDays','retentionPerAccount']],[20,90,1,1,10,3,10])

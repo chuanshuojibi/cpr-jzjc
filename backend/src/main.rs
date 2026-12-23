@@ -49,6 +49,7 @@ fn cancel_source(body: &Value) -> Result<Option<&str>, PluginFault> {
 fn registration() -> ManagementRegistration {
     let routes = [
         ("GET", "api/bootstrap"),
+        ("GET", "api/ops-summary"),
         ("GET", "api/accounts"),
         ("GET", "api/models"),
         ("GET", "api/jobs"),
@@ -120,6 +121,35 @@ async fn handle(
         serde_json::from_slice(&call.payload).map_err(|_| host::fault("请求JSON格式无效"))?
     };
     match (call.request.method.as_str(), call.request.path.as_str()) {
+        ("GET", "api/ops-summary") => {
+            let offset = query("offset").parse::<usize>().unwrap_or(0);
+            let mut by_id = std::collections::BTreeMap::new();
+            for (job, _) in &m.jobs {
+                let row = by_id
+                    .entry(&job.account_id)
+                    .or_insert_with(|| json!({"id":job.account_id,"busy":false}));
+                if job.active() {
+                    row["busy"] = json!(true);
+                }
+                if job.created_at >= row["created"].as_u64().unwrap_or(0) {
+                    row["created"] = json!(job.created_at);
+                    row["status"] = json!(job.status);
+                    row["result"] = json!(job.verdict);
+                    row["method"] = json!(job.config.detection_method);
+                }
+                if job.status == "completed"
+                    && matches!(job.verdict.as_str(), "degraded" | "no_match")
+                    && job.finished_at > row["at"].as_u64()
+                {
+                    row["verdict"] = json!(job.verdict);
+                    row["at"] = json!(job.finished_at);
+                }
+            }
+            let total = by_id.len();
+            Ok(
+                json!({"version":1,"at":host::now(),"total":total,"items":by_id.into_values().skip(offset).take(100).collect::<Vec<_>>() }),
+            )
+        }
         ("GET", "api/bootstrap") => Ok(
             json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":host::keys(h).await?,"groups":host::groups(h).await?,"jobs":m.summaries(),"scheduleStates":m.control.schedule_states,"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()}),
         ),
