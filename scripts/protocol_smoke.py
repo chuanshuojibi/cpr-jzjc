@@ -1102,6 +1102,11 @@ class Integration(unittest.TestCase):
         self.assertNotIn(('jobs',old),self.host.state);self.assertIn(('jobs',newest),self.host.state)
         self.host.request('api/report?id='+old,ok=False)
         jobs=self.host.request('api/jobs')['jobs'];self.assertIn(submitted,[j['id'] for j in jobs]);self.assertEqual(len(jobs),11)
+        # Adding a record invalidates the prior successful retention pass.
+        self.host.tick()
+        remaining = self.host.request('api/jobs')['jobs']
+        self.assertEqual(len(remaining),10)
+        self.assertIn(submitted,[job['id'] for job in remaining])
 
     def test_large_history_management_responses_stay_within_host_limit(self):
         self.config(lowConfidencePercent=0,degradedPercent=100)

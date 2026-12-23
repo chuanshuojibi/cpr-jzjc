@@ -100,6 +100,8 @@ pub struct Manager {
     version: Option<u64>,
     pub jobs: Vec<(Job, Option<u64>)>,
     pub loaded: bool,
+    // Invalidated on job writes/reload. Length and retention also affect pruning.
+    pruned: Option<(usize, usize)>,
     reload_required: Arc<AtomicBool>,
     pub engine: Engine,
     pub progress: Arc<Progress>,
@@ -116,6 +118,7 @@ impl Manager {
             version: None,
             jobs: vec![],
             loaded: false,
+            pruned: None,
             reload_required: Arc::new(AtomicBool::new(false)),
             engine: Engine::new(),
             progress,
@@ -166,6 +169,7 @@ impl Manager {
         self.progress.set_trigger(self.trigger_status());
     }
     async fn save_job(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
+        self.pruned = None;
         let (j, v) = &mut self.jobs[i];
         match host::state_put(host, "jobs", &j.id, j, *v).await {
             Ok(version) => *v = Some(version),
@@ -197,6 +201,7 @@ impl Manager {
             return Ok(());
         }
         self.loaded = false;
+        self.pruned = None;
         self.jobs.clear();
         if let Some(mut r) = host::state_get(host, "control", "main").await? {
             if let Some(config) = r.value.get_mut("config") {
@@ -672,6 +677,7 @@ impl Manager {
                 let version = host::state_put(host, "jobs", &id, &job, None).await?;
                 self.jobs.push((job, Some(version)));
             }
+            self.pruned = None;
             self.control.job_ids.push(id);
             // Publish only after indexing succeeds. Avoid serializing every
             // historical report again for each account in the submission.
@@ -748,34 +754,11 @@ impl Manager {
         // 每个账户只保留最近 N 条记录（活动任务计入条数但不会被删除）；
         // 另有总容量上限，存储预算仍是宿主的最终约束。
         let keep = self.control.config.retention_per_account.max(1) as usize;
-        let mut order: Vec<usize> = (0..self.jobs.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(self.jobs[i].0.created_at));
-        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut expired = BTreeSet::new();
-        for &i in &order {
-            let n = seen.entry(self.jobs[i].0.account_id.as_str()).or_insert(0);
-            *n += 1;
-            if *n > keep {
-                expired.insert(i);
-            }
+        if self.pruned == Some((self.jobs.len(), keep)) {
+            return Ok(());
         }
-        let mut bytes: usize = self
-            .jobs
-            .iter()
-            .map(|(j, _)| serde_json::to_vec(j).unwrap().len())
-            .sum();
-        let mut removed = vec![];
-        // Oldest first so the byte cap also drops the oldest records.
-        for &i in order.iter().rev() {
-            let j = &self.jobs[i].0;
-            if j.active() || j.actions_pending() {
-                continue;
-            }
-            if expired.contains(&i) || bytes > 12 * 1024 * 1024 {
-                bytes = bytes.saturating_sub(serde_json::to_vec(j).unwrap().len());
-                removed.push(j.id.clone());
-            }
-        }
+        self.pruned = None;
+        let removed = expired_jobs(&self.jobs, keep, 12 * 1024 * 1024)?;
         if !removed.is_empty() {
             self.control.job_ids.retain(|id| !removed.contains(id));
             self.save(host).await?;
@@ -785,6 +768,7 @@ impl Manager {
             self.jobs.retain(|(j, _)| !removed.contains(&j.id));
             self.publish(None);
         }
+        self.pruned = Some((self.jobs.len(), keep));
         Ok(())
     }
     async fn gc_banks(&mut self, host: &HostClient) -> Result<(), PluginFault> {
@@ -2361,5 +2345,86 @@ impl ProbeTask {
         )
         .await;
         (self.job.id.clone(), outcome)
+    }
+}
+
+fn expired_jobs(
+    jobs: &[(Job, Option<u64>)],
+    keep: usize,
+    budget: usize,
+) -> Result<BTreeSet<String>, PluginFault> {
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(jobs[i].0.created_at));
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut expired = BTreeSet::new();
+    for &i in &order {
+        let n = seen.entry(jobs[i].0.account_id.as_str()).or_insert(0);
+        *n += 1;
+        if *n > keep {
+            expired.insert(i);
+        }
+    }
+    // Serialize each job at most once, reusing the same scratch allocation.
+    let mut scratch = Vec::new();
+    let mut sizes = Vec::with_capacity(jobs.len());
+    for (job, _) in jobs {
+        scratch.clear();
+        serde_json::to_writer(&mut scratch, job).map_err(|_| fault("无法计算历史记录大小"))?;
+        sizes.push(scratch.len());
+    }
+    let mut bytes: usize = sizes.iter().sum();
+    let mut removed = BTreeSet::new();
+    // Oldest first so the byte cap also drops the oldest records.
+    for &i in order.iter().rev() {
+        let j = &jobs[i].0;
+        if j.active() || j.actions_pending() {
+            continue;
+        }
+        if expired.contains(&i) || bytes > budget {
+            bytes = bytes.saturating_sub(sizes[i]);
+            removed.insert(j.id.clone());
+        }
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    #[test]
+    fn keep_recent_per_account_and_protect_inflight() {
+        let mut jobs = Vec::new();
+        for i in 0..5 {
+            let mut job = crate::domain::tests::job();
+            job.id = i.to_string();
+            job.created_at = i;
+            if i == 3 {
+                job.account_id = "b".into();
+            }
+            if i > 0 {
+                job.status = "completed".into();
+            }
+            if i == 1 {
+                job.group_state = "pending".into();
+            }
+            jobs.push((job, Some(1)));
+        }
+        let size: usize = jobs
+            .iter()
+            .map(|(j, _)| serde_json::to_vec(j).unwrap().len())
+            .sum();
+        assert!(expired_jobs(&jobs, 5, size).unwrap().is_empty());
+        assert_eq!(
+            expired_jobs(&jobs, 5, size - 1).unwrap(),
+            BTreeSet::from(["2".into()])
+        );
+        assert_eq!(
+            expired_jobs(&jobs, 1, size).unwrap(),
+            BTreeSet::from(["2".into()])
+        );
+        assert_eq!(
+            expired_jobs(&jobs, 1, 0).unwrap(),
+            BTreeSet::from(["2".into(), "3".into(), "4".into()])
+        );
     }
 }
