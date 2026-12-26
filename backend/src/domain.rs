@@ -111,6 +111,20 @@ pub enum DetectionMethod {
     Fingerprint,
     /// Check audio support on the fixed Astra model.
     Audio,
+    /// Read the upstream sampling value from a dedicated Astra text request.
+    TopP,
+}
+
+pub const ASTRA_MODEL: &str = "gpt-6.3-astra";
+
+impl DetectionMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fingerprint => "指纹检测",
+            Self::Audio => "音频检测",
+            Self::TopP => "top_p 检测",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -120,14 +134,24 @@ pub struct Config {
     pub detection: DetectionConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<Plan>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_schedule_actions: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trigger_paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passive: Option<crate::passive::Settings>,
     /// Request-log error codes that should enqueue an immediate detection.
     pub trigger_error_codes: Vec<TriggerCode>,
     pub trigger_plans: Vec<String>,
     pub trigger_groups: Vec<String>,
-    /// Empty keeps the original memberships for log-triggered probes.
+    // Read the old log settings once, without enabling them for other sources.
+    #[serde(skip_serializing)]
     pub trigger_pending_group_id: String,
+    #[serde(skip_serializing)]
     pub trigger_auto_restore: bool,
-    /// Minimum minutes between two log-triggered checks of one account.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub review_test_group: bool,
+    /// Minimum minutes between passive or log-triggered checks of one account.
     #[serde(default = "default_trigger_cooldown")]
     pub trigger_cooldown_minutes: u32,
     /// Legacy (<1.15) field, kept so old configs and exports still parse.
@@ -143,6 +167,9 @@ pub struct Config {
     /// older versions, which reject unknown fields, can still read the state.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_detect_confirm: bool,
+    /// Manual return destination is independent of a detection job's policy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manual_restore_original: bool,
 }
 // Retain the flat configuration wire format used by existing backups and reports.
 impl std::ops::Deref for Config {
@@ -165,18 +192,11 @@ pub struct Plan {
     #[serde(default)]
     pub priority: u32,
     pub schedule: Schedule,
-    pub detection: DetectionConfig,
-    #[serde(default)]
-    pub auto_restore: bool,
-}
-impl Plan {
-    pub fn config(&self) -> Config {
-        Config {
-            detection: self.detection.clone(),
-            schedule: self.schedule.clone(),
-            ..Config::default()
-        }
-    }
+    // Read old state and backups only. Never write or execute a plan override.
+    #[serde(default, rename = "detection", skip_serializing)]
+    legacy_detection: Option<DetectionConfig>,
+    #[serde(default, rename = "autoRestore", skip_serializing)]
+    legacy_auto_restore: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -190,6 +210,10 @@ pub struct DetectionConfig {
     pub degraded_models: Vec<String>,
     #[serde(default)]
     pub detection_method: DetectionMethod,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub detection_methods: Vec<DetectionMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation_method: Option<DetectionMethod>,
     #[serde(default)]
     pub degrade_rule: DegradeRule,
     /// The only group used by the "移回正常" action; empty disables it.
@@ -208,6 +232,14 @@ pub struct DetectionConfig {
     pub failure_retries: u32,
     pub request_rejected_action: RequestRejectedAction,
     pub retry_delay_seconds: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub move_before_detection: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pending_group_id: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_restore: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restore_original: bool,
     pub auto_disable: bool,
     pub auto_move_group: bool,
     #[serde(default)]
@@ -248,6 +280,8 @@ impl Default for DetectionConfig {
             timeout_seconds: 120,
             degraded_models: vec!["gpt-5.6-luna".into()],
             detection_method: DetectionMethod::Fingerprint,
+            detection_methods: vec![],
+            confirmation_method: None,
             degrade_rule: DegradeRule::DegradedModel,
             normal_group_id: String::new(),
             normal_group_ids: vec![],
@@ -259,6 +293,10 @@ impl Default for DetectionConfig {
             failure_retries: 4,
             request_rejected_action: RequestRejectedAction::Continue,
             retry_delay_seconds: 10,
+            move_before_detection: false,
+            pending_group_id: String::new(),
+            auto_restore: false,
+            restore_original: false,
             auto_disable: false,
             auto_move_group: false,
             notify_reauth_on_degraded: false,
@@ -270,6 +308,67 @@ impl Default for DetectionConfig {
     }
 }
 impl DetectionConfig {
+    pub fn methods(&self) -> &[DetectionMethod] {
+        if self.detection_methods.is_empty() {
+            std::slice::from_ref(&self.detection_method)
+        } else {
+            &self.detection_methods
+        }
+    }
+
+    pub fn uses_fingerprint(&self) -> bool {
+        self.methods().contains(&DetectionMethod::Fingerprint)
+            || self.confirmation_method == Some(DetectionMethod::Fingerprint)
+    }
+
+    pub fn uses_top_p(&self) -> bool {
+        self.methods().contains(&DetectionMethod::TopP)
+            || self.confirmation_method == Some(DetectionMethod::TopP)
+    }
+
+    fn retire_legacy_top_p(&mut self) -> bool {
+        if self.detection_method != DetectionMethod::TopP && !self.uses_top_p() {
+            return false;
+        }
+        let mut active = self
+            .methods()
+            .iter()
+            .copied()
+            .filter(|m| *m != DetectionMethod::TopP)
+            .collect::<Vec<_>>();
+        self.detection_method = active.first().copied().unwrap_or_default();
+        if active.len() < 2 {
+            active.clear();
+        }
+        self.detection_methods = active;
+        if self.confirmation_method == Some(DetectionMethod::TopP) {
+            self.confirmation_method = None;
+        }
+        // A weaker combination must not inherit automatic account changes.
+        self.auto_disable = false;
+        self.auto_move_group = false;
+        self.request_rejected_action = RequestRejectedAction::Continue;
+        if self.uses_fingerprint() && self.degraded_models.is_empty() {
+            self.degraded_models = Self::default().degraded_models;
+        }
+        true
+    }
+
+    pub fn keep_legacy_method(&mut self) -> bool {
+        let changed = !self.detection_methods.is_empty()
+            || self.confirmation_method.is_some()
+            || self.detection_method == DetectionMethod::TopP;
+        self.detection_method = self
+            .methods()
+            .iter()
+            .copied()
+            .find(|method| *method != DetectionMethod::TopP)
+            .unwrap_or_default();
+        self.detection_methods.clear();
+        self.confirmation_method = None;
+        changed
+    }
+
     /// Groups an account joins when it is moved back to normal.
     pub fn normal_groups(&self) -> &[String] {
         selections(&self.normal_group_ids, &self.normal_group_id)
@@ -296,16 +395,21 @@ impl DetectionConfig {
         self.set_normal_groups(ids);
     }
 }
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             detection: DetectionConfig::default(),
             schedules: vec![],
+            review_schedule_actions: false,
+            trigger_paused: false,
+            passive: Some(Default::default()),
             trigger_error_codes: vec![TriggerCode::Upstream("server_is_overloaded".into())],
             trigger_plans: vec![],
             trigger_groups: vec![],
             trigger_pending_group_id: String::new(),
             trigger_auto_restore: false,
+            review_test_group: false,
             trigger_cooldown_minutes: default_trigger_cooldown(),
             retention_days: HISTORY_RETENTION_DAYS,
             retention_per_account: DEFAULT_RETENTION_PER_ACCOUNT,
@@ -314,6 +418,7 @@ impl Default for Config {
             update_interval_hours: 24,
             mirror_prefix: String::new(),
             skip_detect_confirm: false,
+            manual_restore_original: false,
         }
     }
 }
@@ -323,6 +428,31 @@ impl Config {
         let Some(fields) = value.as_object_mut() else {
             return false;
         };
+        fields.remove("audioProbe");
+        // Do not turn a legacy WS subscription into a new metered rule.
+        fields.remove("triggerWs");
+        // v3.0.0 observed passively without spending tokens. Never enable
+        // metered rechecks just because the legacy observer was enabled.
+        if let Some(p) = fields.get_mut("passive").and_then(|p| p.as_object_mut())
+            && (p.contains_key("mode")
+                || p.contains_key("degradedThreshold")
+                || p.contains_key("restrictOnDegraded"))
+        {
+            let sample_only = p.remove("mode").is_some_and(|v| v == "top_p");
+            p.remove("degradedThreshold");
+            p.remove("restrictOnDegraded");
+            p.insert("enabled".into(), false.into());
+            p.entry("rules").or_insert_with(|| {
+                serde_json::json!(crate::passive::Settings::upgrade(sample_only).rules)
+            });
+        }
+        if let Some(plans) = fields.get_mut("schedules").and_then(|v| v.as_array_mut()) {
+            for plan in plans {
+                if let Some(d) = plan.get_mut("detection").and_then(|v| v.as_object_mut()) {
+                    d.remove("audioProbe");
+                }
+            }
+        }
         let retired = match fields.get("detectionMode").and_then(|v| v.as_str()) {
             Some("fingerprint") => false,
             Some("effort_injection") => true,
@@ -332,27 +462,71 @@ impl Config {
         retired
     }
 
-    pub fn normalize_normal_groups(&mut self) {
-        self.detection.normalize_normal_groups();
-        for plan in &mut self.schedules {
-            plan.detection.normalize_normal_groups();
+    pub fn passive_settings(&self) -> crate::passive::Settings {
+        let mut settings = self.passive.clone().unwrap_or_default();
+        settings.enabled &= !self.trigger_paused;
+        settings
+    }
+
+    pub fn migrate_passive(&mut self, had_settings: bool) {
+        // Only pre-3.0 configurations need the original one-time migration.
+        if had_settings {
+            return;
         }
+        let global = self.detection.retire_legacy_top_p();
+        if global {
+            // Preserve configured triggers for review.
+            self.trigger_paused = self.passive.as_ref().is_some_and(|p| p.enabled)
+                || !self.trigger_error_codes.is_empty();
+            self.auto_restore = false;
+            self.move_before_detection = false;
+            self.schedule.enabled = false;
+        }
+        let mut migrated = global;
+        for plan in &mut self.schedules {
+            if global
+                || plan
+                    .legacy_detection
+                    .as_mut()
+                    .is_some_and(DetectionConfig::retire_legacy_top_p)
+            {
+                plan.schedule.enabled = false;
+                plan.legacy_auto_restore = false;
+                migrated = true;
+            }
+        }
+        self.passive = Some(crate::passive::Settings::upgrade(migrated));
     }
 
     pub fn migrate_schedule(&mut self) {
+        let mut review = !self.trigger_pending_group_id.is_empty() || self.trigger_auto_restore;
+        if !self.trigger_pending_group_id.is_empty() {
+            self.detection.pending_group_id = std::mem::take(&mut self.trigger_pending_group_id);
+        }
+        self.trigger_auto_restore = false;
+        for plan in &mut self.schedules {
+            self.review_schedule_actions |= plan.legacy_detection.take().is_some();
+            review |= std::mem::take(&mut plan.legacy_auto_restore);
+        }
+        if review {
+            self.review_test_group = true;
+            self.move_before_detection = false;
+            self.auto_restore = false;
+        }
         if self.schedules.is_empty() && self.schedule != Schedule::default() {
             self.schedules.push(Plan {
                 id: "legacy".into(),
                 name: "默认定时计划".into(),
                 priority: 0,
                 schedule: std::mem::take(&mut self.schedule),
-                detection: self.detection.clone(),
-                auto_restore: false,
+                legacy_detection: None,
+                legacy_auto_restore: false,
             });
         }
     }
     pub fn validate(&self, model_ids: &[String]) -> Result<(), String> {
-        self.validate_single(model_ids)?;
+        self.validate_detection(model_ids)?;
+        self.validate_schedule(&self.schedule)?;
         if !self.schedules.is_empty() && self.schedule != Schedule::default() {
             return Err("不能同时提交旧计划与多计划".into());
         }
@@ -374,22 +548,12 @@ impl Config {
             {
                 return Err("计划名称应为 1–64 个字符".into());
             }
-            let normal = p.detection.normal_groups();
-            if p.auto_restore
-                && (normal.is_empty() || normal.contains(&p.detection.target_group_id))
-            {
-                return Err(format!(
-                    "{}：自动移回需要选择不同于降智目标的正常分组",
-                    p.name
-                ));
-            }
-            p.config()
-                .validate_single(model_ids)
+            self.validate_schedule(&p.schedule)
                 .map_err(|e| format!("{}：{e}", p.name))?;
         }
         Ok(())
     }
-    fn validate_single(&self, model_ids: &[String]) -> Result<(), String> {
+    fn validate_detection(&self, model_ids: &[String]) -> Result<(), String> {
         if self.target_group_id.len() > 128
             || self.target_group_id.chars().any(char::is_whitespace)
             || self.target_group_id.chars().any(char::is_control)
@@ -397,19 +561,23 @@ impl Config {
         {
             return Err("开启降智移组前请选择目标分组".into());
         }
-        if self.trigger_pending_group_id.len() > 128
+        if (self.move_before_detection && self.pending_group_id.is_empty())
+            || self.pending_group_id.len() > 128
             || self
-                .trigger_pending_group_id
+                .pending_group_id
                 .chars()
                 .any(|c| c.is_whitespace() || c.is_control())
         {
-            return Err("待测试分组无效".into());
+            return Err("请选择有效的待测试分组".into());
         }
         let normal = self.normal_groups();
-        if self.trigger_auto_restore
-            && (self.trigger_pending_group_id.is_empty()
-                || normal.is_empty()
-                || normal.contains(&self.trigger_pending_group_id)
+        if self.auto_restore && !self.move_before_detection {
+            return Err("自动移回需要先启用检测前移入待测试分组".into());
+        }
+        if self.auto_restore
+            && !self.restore_original
+            && (normal.is_empty()
+                || normal.contains(&self.pending_group_id)
                 || normal.contains(&self.target_group_id))
         {
             return Err(
@@ -471,7 +639,23 @@ impl Config {
         if !(1..=16).contains(&self.max_concurrency) {
             return Err("并行检测数须为1至16".into());
         }
-        if (self.detection_method == DetectionMethod::Fingerprint
+        if let Some(p) = &self.passive {
+            p.validate()?;
+            if p.enabled && self.key_id.is_empty() {
+                return Err("启用被动检测前请选择主动检测的计量 Key".into());
+            }
+            validate_scope("被动检测", &p.plans, &p.groups)?;
+        }
+        if self.methods().len() > 3
+            || self
+                .methods()
+                .iter()
+                .enumerate()
+                .any(|(i, method)| self.methods()[..i].contains(method))
+        {
+            return Err("检测方法最多三种，且不可重复".into());
+        }
+        if (self.uses_fingerprint()
             && self.degrade_rule == DegradeRule::DegradedModel
             && self.degraded_models.is_empty())
             || self.degraded_models.len() > 128
@@ -488,7 +672,7 @@ impl Config {
             return Err("日志触发冷却时间须为0至1440分钟".into());
         }
         validate_scope("日志触发", &self.trigger_plans, &self.trigger_groups)?;
-        if self.detection_method == DetectionMethod::Fingerprint {
+        if self.uses_fingerprint() {
             let mut referenced = self.degraded_models.iter().chain(self.aliases.values());
             if let Some(missing) = referenced.find(|m| !model_ids.contains(m)) {
                 return Err(format!("当前指纹库不存在模型：{missing}"));
@@ -519,7 +703,9 @@ impl Config {
                 return Err("镜像前缀须为无认证、查询或片段的HTTPS地址".into());
             }
         }
-        let s = &self.schedule;
+        Ok(())
+    }
+    fn validate_schedule(&self, s: &Schedule) -> Result<(), String> {
         if !["interval", "daily"].contains(&s.kind.as_str())
             || !["filter", "ids"].contains(&s.scope.as_str())
             || !(1..=43200).contains(&s.interval_minutes)
@@ -698,6 +884,7 @@ pub enum AudioSignal {
     Unsupported,
     TooShort,
     Accepted,
+    NotDetected,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -707,6 +894,12 @@ pub struct Round {
     pub verdict: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<DetectionMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirmation: bool,
     pub score: Option<Score>,
     pub finished_at: u64,
 }
@@ -732,6 +925,10 @@ pub struct ProbeFailure {
 pub struct ProbeDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<AudioSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<DetectionMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
     pub kind: String,
     pub elapsed_ms: u64,
     pub received_bytes: usize,
@@ -768,13 +965,22 @@ pub struct ProbeOutcome {
 pub struct PlanSnapshot {
     pub id: String,
     pub name: String,
-    pub auto_restore: bool,
+    // Only jobs already submitted by older versions carry a plan-specific rule.
+    #[serde(
+        default,
+        rename = "autoRestore",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub legacy_auto_restore: bool,
     pub original_groups: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     pub id: String,
+    /// A job snapshot has no passive settings to distinguish it from a pre-3.0 job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active_top_p: bool,
     pub account_id: String,
     pub account_name: String,
     pub source: String,
@@ -792,6 +998,8 @@ pub struct Job {
     pub engine_commit: String,
     pub identity: Option<Identity>,
     pub rounds: Vec<Round>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method_results: Vec<MethodResult>,
     pub samples: Vec<Sample>,
     pub challenges: Vec<Challenge>,
     pub attempts: Vec<Attempt>,
@@ -817,9 +1025,20 @@ pub struct Job {
     pub allow_disabled: bool,
     #[serde(default)]
     pub trigger_group_verified: bool,
-    /// Request-log entry that enqueued this job (source `error_code`).
+    /// None means no trusted snapshot. An empty list means ungrouped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_group_ids: Option<Vec<String>>,
+    /// Log entry or passive observation that enqueued this job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TriggerSource>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MethodResult {
+    pub method: DetectionMethod,
+    pub verdict: String,
+    pub confirmation: bool,
+    pub message: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -871,12 +1090,73 @@ fn no_action() -> String {
     "none".into()
 }
 impl Job {
+    pub fn has_method_workflow(&self) -> bool {
+        self.config.methods().len() > 1 || self.config.confirmation_method.is_some()
+    }
+
+    pub fn confirming_method(&self) -> bool {
+        self.method_results.len() == self.config.methods().len()
+            && self.config.confirmation_method.is_some()
+    }
+
+    pub fn current_method(&self) -> DetectionMethod {
+        self.config
+            .methods()
+            .get(self.method_results.len())
+            .copied()
+            .or(self.config.confirmation_method)
+            .unwrap_or(self.config.methods()[0])
+    }
+
+    pub fn has_primary_hit(&self) -> bool {
+        self.method_results
+            .iter()
+            .any(|result| !result.confirmation && result.verdict == "degraded")
+    }
+
+    pub fn method_verdict(&self) -> &'static str {
+        if self.has_primary_hit() {
+            if self.config.confirmation_method.is_none()
+                || self
+                    .method_results
+                    .iter()
+                    .any(|result| result.confirmation && result.verdict == "degraded")
+            {
+                "degraded"
+            } else {
+                "inconclusive"
+            }
+        } else if self
+            .method_results
+            .iter()
+            .all(|result| result.verdict == "no_match")
+        {
+            "no_match"
+        } else {
+            "inconclusive"
+        }
+    }
+
     pub fn from_stored(mut value: serde_json::Value, now: u64) -> serde_json::Result<Self> {
         let retired = value
             .get_mut("config")
             .is_some_and(Config::strip_legacy_mode);
         let mut job: Self = serde_json::from_value(value)?;
-        if retired || job.config.reasoning_effort == "disabled" {
+        // Preserve the submitted log job's snapshot. Instance migration must
+        // never copy this opt-in to a new job.
+        if job.source == "error_code" && !job.config.trigger_pending_group_id.is_empty() {
+            job.config.detection.pending_group_id =
+                std::mem::take(&mut job.config.trigger_pending_group_id);
+            job.config.move_before_detection = true;
+            job.config.detection.auto_restore = job.config.trigger_auto_restore;
+        }
+        // Passive settings belong to the instance, never to an active probe.
+        // Config's new-instance default must not change a restored snapshot.
+        job.config.passive = None;
+        if retired
+            || job.config.reasoning_effort == "disabled"
+            || (!job.active_top_p && job.config.uses_top_p())
+        {
             if job.active() {
                 job.finish(
                     "interrupted",
@@ -917,10 +1197,9 @@ impl Job {
             .any(|s| ["pending", "attempting"].contains(&s.as_str()))
     }
     pub fn should_restore_group(&self) -> bool {
-        ((self.source == "error_code"
-            && self.trigger_group_verified
-            && self.config.trigger_auto_restore)
-            || (self.source == "schedule" && self.plan.as_ref().is_some_and(|p| p.auto_restore)))
+        ((self.trigger_group_verified && self.config.auto_restore)
+            || (self.source == "schedule"
+                && self.plan.as_ref().is_some_and(|p| p.legacy_auto_restore)))
             && self.status == "completed"
             && self.verdict == "no_match"
     }
@@ -939,6 +1218,13 @@ impl Job {
         } else {
             "已确认降智".to_string()
         }];
+        let (waiting, moved, failed) = if restore && self.config.restore_original {
+            ("等待移回原分组", "已移回原分组", "移回原分组失败")
+        } else if restore {
+            ("等待移回正常分组", "已移回正常分组", "移回正常分组失败")
+        } else {
+            ("等待移入指定分组", "已移入指定分组", "移组失败")
+        };
         for (state, pending, done, failed, error) in [
             (
                 &self.disable_state,
@@ -947,25 +1233,7 @@ impl Job {
                 "关闭调度失败",
                 &self.disable_error,
             ),
-            (
-                &self.group_state,
-                if restore {
-                    "等待移回正常分组"
-                } else {
-                    "等待移入指定分组"
-                },
-                if restore {
-                    "已移回正常分组"
-                } else {
-                    "已移入指定分组"
-                },
-                if restore {
-                    "移回正常分组失败"
-                } else {
-                    "移组失败"
-                },
-                &self.group_error,
-            ),
+            (&self.group_state, waiting, moved, failed, &self.group_error),
         ] {
             match state.as_str() {
                 "pending" | "attempting" => parts.push(pending.into()),
@@ -998,6 +1266,24 @@ impl Job {
         self.pending_outcome = None;
         self.samples.clear();
         self.challenges.clear();
+    }
+    pub fn finish_detection(&mut self, verdict: &str, message: impl Into<String>, now: u64) {
+        self.finish("completed", verdict, message, now);
+        if verdict == "degraded" {
+            if self.config.auto_disable {
+                self.disable_state = "pending".into();
+            }
+            if self.config.auto_move_group {
+                self.group_state = "pending".into();
+            }
+            if self.config.notify_reauth_on_degraded {
+                self.reauth_notify_state = "pending".into();
+            }
+            self.action_message();
+        } else if self.should_restore_group() {
+            self.group_state = "pending".into();
+            self.action_message();
+        }
     }
     /// Whether every challenge of the current round has a validated sample.
     pub fn round_ready(&self) -> bool {

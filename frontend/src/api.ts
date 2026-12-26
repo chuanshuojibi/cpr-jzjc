@@ -1,4 +1,4 @@
-import type { Account, Banks, Config, ErrorTrigger, Group, Job, Report, ScheduleState, ScheduleStates } from './types'
+import type { PassiveStatus, Account, Banks, Config, ErrorTrigger, Group, Job, Report, ScheduleState, ScheduleStates } from './types'
 
 export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const host = window.codexProxyPlugin
@@ -43,6 +43,8 @@ export async function request<T>(method: string, path: string, body?: unknown): 
 }
 export interface Bootstrap { config: Config; configRevision: number; groups: Group[]; keys: { id: string; name: string }[]; jobs: Job[]; banks: Banks; scheduleStates?: ScheduleStates; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }
 export const api = {
+  passive: () => request<PassiveStatus>('GET', 'api/passive'),
+  resetPassive: (accountId: string, requestId: string) => request<{ok:boolean}>('POST', 'api/passive/reset', {accountId, requestId}),
   bootstrap: () => request<Bootstrap>('GET', 'api/bootstrap'),
   accounts: async () => {
     const accounts: Account[] = []; let offset: number | null = 0
@@ -62,15 +64,15 @@ export const api = {
   previewConfig: (config: unknown) => request<{ config: Config }>('POST', 'api/config/preview', { config }),
   runPlan: (id:string, revision:number, requestId:string) => request<ScheduleState>('POST','api/schedules/run',{id,revision,requestId}),
   downgrade: (revision:number) => request<Banks>('POST','api/banks/downgrade',{revision,confirm:'2.2.1'}),
-  submit: (accountIds: string[], requestId: string) => request('POST', 'api/submit', { accountIds, requestId }),
+  submit: (accountIds: string[], requestId: string) => request<{ submitted: string[] }>('POST', 'api/submit', { accountIds, requestId }),
   dispatch: () => request<{ ok: boolean }>('POST', 'api/dispatch', {}),
-  cancel: (id?: string, source?: 'manual' | 'schedule' | 'error_code') => request('POST', 'api/cancel', { id, source }),
+  cancel: (id?: string, source?: 'manual' | 'schedule' | 'error_code' | 'passive') => request('POST', 'api/cancel', { id, source }),
   delete: (id: string) => request('POST', 'api/delete', { id }),
   deleteMany: (ids: string[]) => request<{ deleted: number; skipped: number }>('POST', 'api/delete', { ids }),
   retryDisable: (id: string) => request('POST', 'api/retry-disable', { id }),
   retryGroup: (id: string) => request('POST', 'api/retry-group', { id }),
   moveAccountGroup: (accountId: string, group: 'normal' | 'degraded') => request<{ moved: boolean }>('POST', `api/move-${group}`, { accountId }),
-  moveAccounts: (accountIds: string[], group: 'normal' | 'degraded', targetGroupIds: string[]) => request<{ movedIds: string[] }>('POST', `api/move-${group}`, { accountIds, targetGroupIds }),
+  moveAccounts: (accountIds: string[], group: 'normal' | 'degraded' | 'original', targetGroupIds: string[]) => request<{ movedIds: string[] }>('POST', `api/move-${group}`, { accountIds, targetGroupIds }),
   bank: (operation: 'check' | 'apply' | 'rollback' | 'builtin') => request<Banks>('POST', `api/banks/${operation}`, {}),
 }
 export const date = (value: number | string | null | undefined) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—'

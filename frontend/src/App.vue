@@ -1,37 +1,59 @@
 <script setup lang="ts">
 import { useJobIndex } from './useJobIndex'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { Activity, CalendarClock, ChevronRight, CircleAlert, CircleCheck, History, ListChecks, LoaderCircle, Play, RefreshCw, RotateCcw, ScrollText, Search, SearchX, Settings2, ShieldAlert, Square, TriangleAlert, Users, Zap } from '@lucide/vue'
+import { Activity, CalendarClock, ChevronRight, CircleAlert, CircleCheck, History, ListChecks, LoaderCircle, Play, Radio, RefreshCw, RotateCcw, ScrollText, Search, SearchX, Settings2, ShieldAlert, Square, TriangleAlert, Users, Zap } from '@lucide/vue'
 import { ZButton } from '@codex-proxy/ui/button'
 import { ZInput } from '@codex-proxy/ui/input'
 import { ZSelect } from '@codex-proxy/ui/select'
 import { ZCheckbox } from '@codex-proxy/ui/checkbox'
 import { ZTable, type TableColumn, type TableSort } from '@codex-proxy/ui/table'
 import { ZPagination } from '@codex-proxy/ui/pagination'
-import { ZDialog } from '@codex-proxy/ui/dialog'
+import ViewportDialog from './components/ViewportDialog.vue'
+import Observations from './components/Observations.vue'
 import { ZEmpty } from '@codex-proxy/ui/empty'
 import { planLabel, planStyle } from './plans'
 import { normalGroups } from './schedules'
 import Settings from './components/Settings.vue'
+import TriggerDetails from './components/TriggerDetails.vue'
 import ToastRegion from './components/ToastRegion.vue'
 import { api, active, date, percent, status, statusLabels, verdict } from './api'
 import { createRequestId } from './request-id'
-import { measureVisibleArea, useVisibleArea } from './visible-area'
-import type { Account, AudioSignal, Banks, Config, ErrorTrigger, Group, Job, Report, ScheduleStates, TriggerCode } from './types'
+import { useVisibleArea } from './visible-area'
+import { detectionMethodLabels, detectionMethodsOf, detectionModel, usesDetectionMethod } from './types'
+import type { Account, AudioSignal, Banks, Config, DetectionConfig, ErrorTrigger, Group, Job, Report, ScheduleStates, TriggerCode } from './types'
 
 type Tone = 'success' | 'danger' | 'warning' | 'info' | 'primary' | 'neutral'
 type Diagnostics = NonNullable<Report['attempts'][number]['diagnostics']>
 
-const tab = ref('accounts'), loading = ref(true), busy = ref(false), error = ref(''), notice = ref('')
+const tab = ref('accounts'), busy = ref(false), error = ref(''), notice = ref('')
+const configLoading = ref(false), configError = ref('')
+const accountsLoading = ref(false), accountsReady = ref(false), accountsError = ref('')
+const progressError = ref('')
 // Which action is running, so only the control that started it shows a spinner.
-const pending = ref(''), loadFailed = ref(false), scrolled = ref(false)
-const tabs = [{ key:'accounts', label:'账户检测', icon:Users }, { key:'settings', label:'参数配置', icon:Settings2 }, { key:'history', label:'检测历史', icon:History }]
+const pending = ref(''), scrolled = ref(false)
+const tabs = [{ key:'accounts', label:'账户检测', icon:Users }, { key:'settings', label:'参数配置', icon:Settings2 }, { key:'history', label:'检测历史', icon:History }, { key:'observations', label:'请求观测', icon:Radio }]
 const tabIndex = computed(() => Math.max(0, tabs.findIndex(t => t.key === tab.value)))
 const accounts = ref<Account[]>([]), jobs = ref<Job[]>([]), config = ref<Config>(), banks = ref<Banks>()
 const allGroups = ref<Group[]>([])
 const settingsSection = ref('request')
+// Saving remounts the settings form. Keep the user's disclosure state.
+const fingerprintOpen = ref(false)
+const generalOpen = ref(false)
 const keys = ref<{ id:string; name:string }[]>([]), revision = ref(0), settingsKey = ref(0), nextDue = ref<number|null>(null), scheduleError = ref<string|null>(null)
 const errorTrigger = ref<ErrorTrigger>()
+const lastHit = ref<ErrorTrigger>()
+const hitOpen = ref(false)
+const timeOfDay = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+const hitField = computed(() => {
+  const code = errorTrigger.value?.matchedCode
+  if (typeof code === 'number') return 'HTTP ' + code
+  return code?.replace(/^(HTTP|WebSocket|WS) · /, '').replace(/ 命中$/, '') || '—'
+})
+function showLastHit() {
+  if (!errorTrigger.value?.matchedAt) return
+  lastHit.value = { ...errorTrigger.value }
+  hitOpen.value = true
+}
 const search = ref(''), plan = ref(''), state = ref(''), group = ref(''), resultFilter = ref(''), page = ref(1), pageSize = ref(100), selected = ref<string[]>([])
 const queueOnly = ref(false)
 const resultOptions = [{value:'',label:'全部检测结果'},{value:'degraded',label:'降智'},{value:'no_match',label:'未降智'},{value:'other',label:'其他'}]
@@ -47,16 +69,18 @@ const historySearch = ref(''), historyVerdict = ref(''), historyPage = ref(1), h
 const report = ref<Report>(), reportOpen = ref(false), roundIndex = ref(0), showAllModels = ref(false)
 const confirmIds = ref<string[]>([]), confirmOpen = ref(false), muteTouched = ref(false)
 const deleteIds = ref<string[]>([]), deleteOpen = ref(false)
-let timer: ReturnType<typeof setTimeout> | undefined, clockTimer: ReturnType<typeof setInterval> | undefined, polling = false, disposed = false, failures = 0, progressRevision: string | undefined
+let timer: ReturnType<typeof setTimeout> | undefined, clockTimer: ReturnType<typeof setInterval> | undefined
+let disposed = false, failures = 0, progressRevision: string | undefined
+let progressEpoch = 0, pollingEpoch: number | undefined, accountsEpoch = 0
 const clock = ref(Date.now())
 const requestIds = new Map<string,string>()
 const plans = computed(() => [{ value:'',label:'全部订阅' }, ...Array.from(new Set(accounts.value.map(a => a.planType || 'unknown'))).sort().map(p => ({ value:p,label:p }))])
 const groups = computed(() => [{ value:'',label:'全部分组' }, {value:'__ungrouped__',label:'未分组'}, ...Array.from(new Map(accounts.value.flatMap(a => a.groups).map(g => [g.id,g])).values()).map(g => ({value:g.id,label:g.name}))])
 const statuses = computed(() => [{value:'',label:'全部账户状态'},{value:'disabled',label:'已停用'},...Array.from(new Set(accounts.value.map(a => a.status))).map(s => ({ value:s,label:statusLabels[s] || s }))])
 const accountTone = (a: Account): Tone => !a.enabled ? 'neutral' : ({ normal:'success', error:'danger', quota_paused:'warning', quota_exhausted:'warning', rate_limited:'warning' } as Record<string,Tone>)[a.status] || 'info'
-const { jobOf, manualActive, inQueue } = useJobIndex(jobs)
+const { jobOf, inQueue } = useJobIndex(jobs)
 const query = computed(() => search.value.trim().toLowerCase())
-const canDetect = (a: Account) => a.enabled && a.supported && !manualActive(a)
+const canDetect = (a: Account) => !!config.value && a.enabled && a.supported && !processingAccounts.value.has(a.id)
 const filtered = computed(() => accounts.value.filter(a => {
   const j = jobOf(a)
   return (!plan.value || (a.planType || 'unknown') === plan.value)
@@ -92,14 +116,11 @@ const sortedAccounts = computed(() => {
     .map(item => item.row)
 })
 const visible = computed(() => sortedAccounts.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value))
-// Manual move destinations. Only 移回正常 can list several groups.
+// Fixed destinations are shared. Original memberships belong to each account.
+const manualOriginal = computed(() => !!config.value?.manualRestoreOriginal)
 const normalTargets = computed(() => config.value ? normalGroups(config.value) : [])
 const degradedTargets = computed(() => config.value?.targetGroupId ? [config.value.targetGroupId] : [])
-const degradedGroupIds = computed(() => new Set([
-  ...degradedTargets.value,
-  ...(config.value?.schedules ?? []).map(plan => plan.detection.targetGroupId).filter(Boolean),
-]))
-const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(normalTargets.value.length || degradedTargets.value.length))
+const canSelect = (a: Account) => canDetect(a) || (a.supported && !processingAccounts.value.has(a.id) && !!(manualOriginal.value || normalTargets.value.length || degradedTargets.value.length))
 const pageCandidates = computed(() => visible.value.filter(canSelect))
 const selectedIds = computed(() => new Set(selected.value))
 const selectedAccounts = computed(() => accounts.value.filter(a => selectedIds.value.has(a.id)))
@@ -108,9 +129,10 @@ const allPage = computed(() => pageCandidates.value.length > 0 && pageCandidates
 const activeJobs = computed(() => jobs.value.filter(j => active(j)).length)
 const manualJobs = computed(() => jobs.value.filter(j => j.source === 'manual' && active(j)).length)
 const scheduledJobs = computed(() => jobs.value.filter(j => j.source === 'schedule' && active(j)).length)
+const passiveJobs = computed(() => jobs.value.filter(j => j.source === 'passive' && active(j)).length)
 const triggeredJobs = computed(() => jobs.value.filter(j => j.source === 'error_code' && active(j)).length)
 const runningJobs = computed(() => jobs.value.filter(j => j.status === 'running').length)
-const queueBreakdown = computed(() => [['手动', manualJobs.value], ['定时', scheduledJobs.value], ['日志触发', triggeredJobs.value]].filter(([, n]) => n).map(([label, n]) => `${label} ${n}`).join(' · '))
+const queueBreakdown = computed(() => [['手动', manualJobs.value], ['定时', scheduledJobs.value], ['日志触发', triggeredJobs.value], ['被动触发', passiveJobs.value]].filter(([, n]) => n).map(([label, n]) => `${label} ${n}`).join(' · '))
 const detectable = computed(() => accounts.value.filter(a => a.enabled && a.supported).length)
 const disabledCount = computed(() => accounts.value.filter(a => !a.enabled).length)
 const degradedCount = computed(() => accounts.value.filter(a => a.supported && resultCategory(jobOf(a)) === 'degraded').length)
@@ -121,7 +143,7 @@ const filtersActive = computed(() => !!(search.value.trim() || plan.value || sta
 function clearFilters() { search.value=''; plan.value=''; state.value=''; group.value=''; resultFilter.value=''; queueOnly.value=false }
 const historyFiltersActive = computed(() => !!(historySearch.value.trim() || historyVerdict.value || historyPlan.value))
 function clearHistoryFilters() { historySearch.value=''; historyVerdict.value=''; historyPlan.value='' }
-const firstLoad = computed(() => loading.value && !accounts.value.length)
+const firstLoad = computed(() => accountsLoading.value && !accountsReady.value)
 const enabledPlans = computed(() => config.value?.schedules?.filter(p => p.schedule.enabled) ?? [])
 const firstPlan = computed(() => enabledPlans.value.find(p => scheduleStates.value[p.id]?.nextDue === nextDue.value) ?? enabledPlans.value[0])
 const autoEnabled = computed(() => !!enabledPlans.value.length || !!config.value?.schedule.enabled)
@@ -171,7 +193,7 @@ const triggerTone = computed<Tone>(() => !errorTrigger.value?.enabled ? 'neutral
 const isActive = (s: string) => ['queued','running'].includes(s)
 const shownVerdict = (j: Job | Report) => isActive(j.status) || j.status !== 'completed' ? j.status : j.verdict
 const verdictTone = (v: string): Tone => ({ degraded:'danger', suspected:'warning', low_confidence:'warning', inconclusive:'neutral', no_match:'success', queued:'info', running:'primary', failed:'warning', interrupted:'warning', cancelled:'neutral' } as Record<string,Tone>)[v] || 'neutral'
-const sourceLabel = (source?: string, code?: TriggerCode | null, name?: string) => source === 'schedule' ? (name ? '定时 · '+name : '定时') : source === 'error_code' ? `日志触发${code ? ` ${code}` : ''}` : '手动'
+const sourceLabel = (source?: string, code?: TriggerCode | null, name?: string) => source === 'schedule' ? (name ? '定时 · '+name : '定时') : source === 'passive' ? '被动触发' : source === 'error_code' ? `日志触发${code ? ` ${code}` : ''}` : '手动'
 const degradedModels = computed(() => new Set(config.value?.degradedModels ?? []))
 
 const history = computed(() => jobs.value.filter(j => (!historyPlan.value || j.plan?.id === historyPlan.value) && (!historySearch.value || `${j.accountName} ${j.accountId}`.toLowerCase().includes(historySearch.value.toLowerCase())) && (!historyVerdict.value || resultCategory(j) === historyVerdict.value)))
@@ -203,7 +225,26 @@ function selectOne(id:string,checked:boolean) { selected.value=checked ? Array.f
 function selectPage(checked:boolean) { const ids=pageCandidates.value.map(a => a.id); selected.value=checked ? Array.from(new Set([...selected.value,...ids])) : selected.value.filter(id => !ids.includes(id)) }
 function selectHistoryOne(id:string,checked:boolean) { historySelected.value=checked ? Array.from(new Set([...historySelected.value,id])) : historySelected.value.filter(x => x !== id) }
 function selectHistoryAll(checked:boolean) { const ids=historyCandidates.value.map(j => j.id); historySelected.value=checked ? Array.from(new Set([...historySelected.value,...ids])) : historySelected.value.filter(id => !ids.includes(id)) }
-async function refreshJobs() { const r=await api.jobs(); jobs.value=r.jobs; banks.value=r.banks; scheduleStates.value=r.scheduleStates??{}; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value; progressRevision=undefined }
+// 旧的轮询可能还在分页，不能让它覆盖新配置对应的任务和计划。
+function invalidateProgress() {
+  progressEpoch++
+  progressRevision = undefined
+  failures = 0
+  progressError.value = ''
+}
+async function refreshJobs() {
+  const r = await api.jobs()
+  invalidateProgress()
+  jobs.value = r.jobs
+  banks.value = r.banks
+  scheduleStates.value = r.scheduleStates ?? {}
+  nextDue.value = r.nextDue
+  scheduleError.value = r.scheduleError
+  errorTrigger.value = r.errorTrigger ?? errorTrigger.value
+}
+function byteSize(bytes: number) {
+  return bytes < 100 ? `${bytes} B` : `${(bytes/1024).toFixed(1)} KB`
+}
 function progressText(j: Job | Report) {
   const p=j.progress
   if (j.status==='queued' && !p) return `${j.message} · 已排队 ${Math.max(0,Math.floor((clock.value-(j.createdAt ?? clock.value))/1000))} 秒`
@@ -220,7 +261,7 @@ function progressText(j: Job | Report) {
   if (stale>=90) return `进度长时间未更新（${stale} 秒），等待后台恢复`
   const elapsed=Math.max(0,Math.floor((clock.value-p.stageStartedAt)/1000))
   const d=p.detail
-  const traffic=d.outputBytes != null ? ` · 正文 ${(d.outputBytes/1024).toFixed(1)} KB` : d.receivedBytes ? ` · 流数据 ${(d.receivedBytes/1024).toFixed(1)} KB` : ''
+  const traffic=d.outputBytes != null ? ` · 正文 ${byteSize(d.outputBytes)}` : d.receivedBytes ? ` · 流数据 ${byteSize(d.receivedBytes)}` : ''
   return `${labels[p.stage] || j.message} · ${elapsed} 秒${traffic}`
 }
 /** Secondary line under a verdict: live progress, failures and follow-up
@@ -240,7 +281,7 @@ function detailText(j: Job | Report) {
 // A check that failed says nothing about degradation, so it stays out of red.
 const detailClass = (j: Job | Report) => j.status === 'failed' ? 'text-warning' : /失败/.test(j.message || '') ? 'text-danger' : ''
 function diagText(d: Diagnostics) {
-  return `耗时 ${(d.elapsedMs/1000).toFixed(1)} 秒${d.outputBytes != null ? ` · 正文 ${(d.outputBytes/1024).toFixed(1)} KB` : ''} · 流数据 ${(d.receivedBytes/1024).toFixed(1)} KB${d.budgetMs != null ? ` · 本次请求窗口 ${(d.budgetMs/1000).toFixed(1)} 秒` : ''}`
+  return `耗时 ${(d.elapsedMs/1000).toFixed(1)} 秒${d.outputBytes != null ? ` · 正文 ${byteSize(d.outputBytes)}` : ''} · 流数据 ${byteSize(d.receivedBytes)}${d.budgetMs != null ? ` · 本次请求窗口 ${(d.budgetMs/1000).toFixed(1)} 秒` : ''}`
 }
 function retryWait(ms: number) {
   const seconds = Math.ceil(ms / 1000)
@@ -250,7 +291,7 @@ function retryWait(ms: number) {
 }
 
 const reportTop = computed(() => {
-  const s = report.value?.rounds.at(-1)?.score
+  const s = report.value?.rounds.slice().reverse().find(round => round.score != null)?.score
   if (!s) return undefined
   return { model: s.prediction, label: s.results.find(r => r.model === s.prediction)?.label || s.prediction, probability: s.probability }
 })
@@ -271,27 +312,41 @@ const audioLabels: Record<AudioSignal, string> = {
   unsupported: '模型明确拒绝音频输入，计入降智确认轮数。',
   too_short: '上游返回 audio_too_short（音频太短），判为未降智。',
   accepted: '上游完整回复 AUDIO，判为未降智。',
+  not_detected: '模型回复 NONE，未识别到音频附件。计入降智确认轮数。',
 }
-const audioReport = computed(() => report.value?.config.detectionMethod === 'audio')
+const roundMethod = computed(() => currentRound.value?.method ?? report.value?.config.detectionMethod)
+const methodNames = (c: DetectionConfig | undefined) => detectionMethodsOf(c).map(method => detectionMethodLabels[method]).join(' → ')
+const checkModels = (c: DetectionConfig) => {
+  const methods = new Set(detectionMethodsOf(c))
+  if (c.confirmationMethod) methods.add(c.confirmationMethod)
+  const models = [...methods].map(method => detectionModel(c, method))
+  if (new Set(models).size === 1) return models[0]
+  return [...methods].map(method => `${detectionMethodLabels[method]} · ${detectionModel(c, method)}`).join('，')
+}
 const snapshot = computed(() => {
   const r = report.value, c = r?.config
   if (!r || !c) return []
   const planRows = r.plan ? [
     ['定时计划', r.plan.name], ['计量 Key', c.keyId], ['并行上限', c.maxConcurrency],
     ['确认降智后停用', c.autoDisable?'是':'否'], ['降智移组',c.autoMoveGroup?groupName(c.targetGroupId):'关闭'],
-    ['未降智自动移回', r.plan.autoRestore?groupNames(normalGroups(c)):'关闭']
   ] : []
-  if (audioReport.value) return [
+  const common = [
     ...planRows,
-    ['检查方法', '音频检测'], ['请求模型', c.requestModel], ['音频样本', 'demo.wav · 10 ms'],
+    ['检测前移组', c.moveBeforeDetection ? groupName(c.pendingGroupId) : '关闭'],
+    ['未降智自动移回', c.autoRestore || r.plan?.autoRestore ? restoreLabel(c, r.originalGroupIds) : '关闭'],
+    ['检测顺序', methodNames(c)], ['确认复检', c.confirmationMethod ? detectionMethodLabels[c.confirmationMethod] : '不要求'],
+    ['请求模型', checkModels(c)],
     ['连续确认轮数', `${c.confirmationRounds} 轮`], ['失败后重试', `${c.failureRetries} 次`], ['复测与重试间隔', `${c.retryDelaySeconds} 秒`],
     ['单次请求超时', `${c.timeoutSeconds} 秒`], ['请求被拒绝后', c.requestRejectedAction === 'disable' ? '停止账户调度' : '保留调度'],
   ] as [string, string | number][]
+  if (usesDetectionMethod(c, 'audio')) {
+    common.push(['音频样本', 'demo.wav · 10 ms'])
+  }
+  if (!usesDetectionMethod(c, 'fingerprint')) return common
   return [
-    ...planRows,
-    ['请求模型', c.requestModel], ['检查方法', '指纹检测'], ['推理强度', c.reasoningEffort || '默认'], ['温度', c.temperature ?? '默认'], ['最大输出', `${c.maxOutputTokens} tokens`],
-    ['失败后重试', `${c.failureRetries} 次`], ['请求被拒绝后', c.requestRejectedAction==='disable' ? '停止账户调度' : '保留调度，下次继续检测'],
-    ['单次请求超时', `${c.timeoutSeconds} 秒`], ['降智判定阈值', `${c.degradedPercent}%`], ['低置信度阈值', `${c.lowConfidencePercent}%`], ['连续确认轮数', `${c.confirmationRounds} 轮`],
+    ...common,
+    ['指纹推理强度', c.reasoningEffort || '默认'], ['温度', c.temperature ?? '默认'], ['最大输出', `${c.maxOutputTokens} tokens`],
+    ['降智判定阈值', `${c.degradedPercent}%`], ['低置信度阈值', `${c.lowConfidencePercent}%`],
     ['低置信度复测', `${c.lowConfidenceRetries} 次`], ['每轮挑战数', `${c.challengesPerRound ?? 1} 个`], ['判定规则', c.degradeRule === 'target_mismatch' ? '与目标模型不匹配' : '出现降级模型'], ['降智模型', c.degradedModels?.join('、') || '—'], ['检测器版本', r.bankCommit?.slice(0,12) || '—'], ['lm-detector 提交', r.engineCommit?.slice(0,12) || '—'],
   ] as [string, string | number][]
 })
@@ -314,9 +369,9 @@ async function dispatchQueue() {
   }
 }
 
-async function refreshProgress() {
+async function refreshProgress(epoch: number) {
   const r=await api.progress(progressRevision)
-  if (disposed) return
+  if (disposed || epoch !== progressEpoch) return
   progressRevision=r.revision; scheduleStates.value=r.scheduleStates??{}; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value
   if (r.dispatchReady) void dispatchQueue()
   if (!r.changed || !r.jobs) return
@@ -327,13 +382,13 @@ async function refreshProgress() {
     return (j.triggerGroupVerified && !prev?.triggerGroupVerified)
       || (j.disableState==='disabled' && prev?.disableState!==j.disableState)
       || (j.groupState==='moved' && prev?.groupState!==j.groupState)
-  })) await loadAccounts()
+  })) void loadAccounts()
   const current=report.value
   if (reportOpen.value && current) {
     const job=r.jobs.find(j=>j.id===current.id)
     if (job && (job.attemptCount!==current.attempts.length || job.roundCount!==current.rounds.length || job.status!==current.status || job.disableState!==current.disableState || job.groupState!==current.groupState || job.triggerGroupVerified!==current.triggerGroupVerified)) {
       const updated=await api.report(current.id)
-      if (reportOpen.value && report.value?.id===current.id) {
+      if (!disposed && epoch === progressEpoch && reportOpen.value && report.value === current) {
         const followingLatest=roundIndex.value>=current.rounds.length-1
         report.value=updated
         if (followingLatest) roundIndex.value=Math.max(0,updated.rounds.length-1)
@@ -345,14 +400,28 @@ async function refreshProgress() {
 }
 function schedulePoll(delay?: number) {
   if (timer) clearTimeout(timer)
-  if (disposed || document.hidden) return
+  if (disposed || document.hidden || !config.value) return
   timer=setTimeout(poll,delay ?? (failures ? Math.min(30000,1000*2**failures) : (activeJobs.value || jobs.value.some(j=>[j.disableState,j.groupState].some(s=>['pending','attempting'].includes(s)))) ? 1000 : 10000))
 }
 async function poll() {
-  if (disposed || document.hidden || polling) return
-  polling=true
-  try { await refreshProgress(); failures=0 } catch(e) { failures++; if (failures>=3) error.value=(e as Error).message }
-  finally { polling=false; schedulePoll() }
+  if (disposed || document.hidden || pollingEpoch === progressEpoch) return
+  const epoch = progressEpoch
+  pollingEpoch = epoch
+  try {
+    await refreshProgress(epoch)
+    if (epoch !== progressEpoch) return
+    failures = 0
+    progressError.value = ''
+  } catch (e) {
+    if (epoch !== progressEpoch) return
+    failures++
+    if (!progressRevision || failures >= 3) progressError.value = (e as Error).message
+  } finally {
+    if (pollingEpoch === epoch) {
+      pollingEpoch = undefined
+      schedulePoll(epoch === progressEpoch ? undefined : 0)
+    }
+  }
 }
 function syncClock() {
   clearInterval(clockTimer)
@@ -365,14 +434,53 @@ function visibilityChanged() {
   schedulePoll(0)
 }
 
-async function loadAccounts() { accounts.value=(await api.accounts()).accounts }
+// 首屏、手动刷新、任务状态变化和移组核对都只允许最新一次读取更新页面。
+async function loadAccounts(mode: 'refresh' | 'verify' = 'refresh') {
+  const epoch = ++accountsEpoch
+  accountsLoading.value = true
+  accountsError.value = ''
+  try {
+    const { accounts: rows } = await api.accounts()
+    if (!disposed && epoch === accountsEpoch) {
+      accounts.value = rows
+      accountsReady.value = true
+    }
+    return rows
+  } catch (e) {
+    if (mode === 'verify') throw e
+    if (!disposed && epoch === accountsEpoch) accountsError.value = (e as Error).message
+    return []
+  } finally {
+    if (epoch === accountsEpoch) accountsLoading.value = false
+  }
+}
 async function action(fn: () => Promise<void>, key = '') { if(busy.value) return; busy.value=true; pending.value=key; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; pending.value=''; schedulePoll(0) } }
-async function load() { loading.value=true; loadFailed.value=false; try { const [b,a]=await Promise.all([api.bootstrap(),api.accounts()]); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; accounts.value=a.accounts; scheduleStates.value=b.scheduleStates??{}; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++ } catch(e) { loadFailed.value=true; error.value=(e as Error).message } finally { loading.value=false } }
-async function retryLoad() { error.value=''; await load(); schedulePoll(0) }
+async function loadConfig() {
+  if (configLoading.value) return
+  configLoading.value = true
+  configError.value = ''
+  try {
+    const b = await api.bootstrap()
+    invalidateProgress()
+    config.value = b.config
+    if (!b.configRevision) config.value.schedule.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+    revision.value = b.configRevision
+    banks.value = b.banks
+    keys.value = b.keys
+    allGroups.value = b.groups
+    jobs.value = b.jobs
+    scheduleStates.value = b.scheduleStates ?? {}
+    nextDue.value = b.nextDue
+    scheduleError.value = b.scheduleError
+    errorTrigger.value = b.errorTrigger
+    settingsKey.value++
+    schedulePoll(0)
+  } catch (e) { configError.value = (e as Error).message }
+  finally { configLoading.value = false }
+}
 async function openSubmit(ids:string[]) {
   if (busy.value) return
   if (config.value?.skipDetectConfirm) { confirmIds.value=ids; await submit(); return }
-  await measureVisibleArea()
   confirmIds.value=ids; muteTouched.value=false; confirmOpen.value=true
 }
 async function toggleConfirm() {
@@ -386,17 +494,27 @@ async function submit() {
     const signature=[...confirmIds.value].sort().join(',')
     let id=requestIds.get(signature)
     if (!id) { id=createRequestId(); requestIds.set(signature,id) }
-    await api.submit(confirmIds.value,id)
+    const {submitted} = await api.submit(confirmIds.value,id)
+    const skipped = confirmIds.value.length - submitted.length
     requestIds.delete(signature)
-    dispatchAfter=0
-    void dispatchQueue()
+    if (submitted.length) { dispatchAfter=0; void dispatchQueue() }
     confirmOpen.value=false
     selected.value=selected.value.filter(id => !confirmIds.value.includes(id))
     await refreshJobs()
-    notice.value='检测任务已保存，已请求立即执行。'
+    notice.value=skipped ? `已提交 ${submitted.length} 个账户，跳过 ${skipped} 个已有任务的账户。` : '检测任务已保存，已请求立即执行。'
   }, 'submit')
 }
-async function save(c:Config) { await action(async () => { const r=await api.save(c,revision.value); config.value=r.config; revision.value=r.revision; settingsKey.value++; await refreshJobs(); notice.value='参数已保存。' }, 'save') }
+async function save(c: Config) {
+  await action(async () => {
+    const r = await api.save(c, revision.value)
+    config.value = r.config
+    revision.value = r.revision
+    settingsKey.value++
+    // action 结束即触发全量进度刷新，保存成功不依赖历史列表的分页结果。
+    invalidateProgress()
+    notice.value = '参数已保存。'
+  }, 'save')
+}
 async function runPlan(id:string) {
   await action(async () => {
     const key='plan:'+id
@@ -413,74 +531,103 @@ async function runPlan(id:string) {
 async function downgrade() {
   await action(async () => {
     await api.downgrade(revision.value)
-    await load()
+    await loadConfig()
+    void loadAccounts()
     notice.value='已清理在线指纹库和定时计划，可切换到 2.2.1。'
   }, 'downgrade')
 }
 async function bank(operation:'check'|'apply'|'rollback'|'builtin') { await action(async () => { banks.value=await api.bank(operation); notice.value=operation==='check' ? (banks.value.update.error ? '' : banks.value.update.available ? '发现可用更新。' : '当前指纹库已是最新内容。') : '指纹库版本已切换，新任务将使用此版本。' }, 'bank:'+operation) }
-async function openReport(id:string) { await action(async () => { const next=await api.report(id); await measureVisibleArea(); report.value=next; roundIndex.value=0; reportOpen.value=true }, 'report:'+id) }
-async function cancel(id?:string, source?:'manual'|'schedule'|'error_code') { await action(async () => { await api.cancel(id,source); await refreshJobs() }, 'cancel:'+(id ?? source)) }
+async function openReport(id:string) { await action(async () => { const next=await api.report(id); report.value=next; roundIndex.value=0; reportOpen.value=true }, 'report:'+id) }
+async function cancel(id?:string, source?:'manual'|'schedule'|'error_code'|'passive') { await action(async () => { await api.cancel(id,source); await refreshJobs() }, 'cancel:'+(id ?? source)) }
 async function remove(id:string) { await action(async () => { await api.delete(id); historySelected.value=historySelected.value.filter(x=>x!==id); await refreshJobs() }, 'delete:'+id) }
-async function openDelete(ids:string[]) { await measureVisibleArea(); deleteIds.value=ids; deleteOpen.value=true }
+function openDelete(ids:string[]) { deleteIds.value=ids; deleteOpen.value=true }
 async function removeSelected() { await action(async () => { const ids=deleteIds.value; const r=await api.deleteMany(ids); deleteOpen.value=false; historySelected.value=historySelected.value.filter(id=>!ids.includes(id)); await refreshJobs(); notice.value=`已删除 ${r.deleted} 条检测记录${r.skipped ? `，${r.skipped} 条正在执行或处理操作已跳过` : ''}。` }, 'delete-selected') }
-async function retryDisable(id:string) { await action(async () => { await api.retryDisable(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }, 'retry-disable') }
+async function retryDisable(id:string) { await action(async () => { await api.retryDisable(id); await refreshJobs(); await loadAccounts('verify'); if(report.value?.id===id) report.value=await api.report(id) }, 'retry-disable') }
 const groupName = (id: string) => allGroups.value.find(g => g.id === id)?.name || id
 const groupNames = (ids: string[]) => ids.map(groupName).join('、')
+const originalName = (ids: string[]) => ids.length ? groupNames(ids) : '未分组'
+const restoreLabel = (c: Config, original?: string[]) => c.restoreOriginal
+  ? (original ? `原分组（${originalName(original)}）` : '各账户原分组')
+  : groupNames(normalGroups(c))
 const inGroups = (a: Account, ids: string[]) => a.groups.length === ids.length && a.groups.every(g => ids.includes(g.id))
 const moveHint = (a: Account, ids: string[]) => `${inGroups(a, ids) ? '已在' : '移入'}「${groupNames(ids)}」`
 const processingAccounts = computed(() => new Set(jobs.value.filter(j => !historyDeletable(j)).map(j => j.accountId)))
-const canMoveGroup = (a: Account, ids: string[]) => a.supported && !busy.value && !inGroups(a, ids) && !processingAccounts.value.has(a.id)
-type MoveGroup = 'normal' | 'degraded'
+const canMoveGroup = (a: Account, ids?: string[]) => a.supported && !busy.value && !processingAccounts.value.has(a.id) && (!ids || !inGroups(a, ids))
+type MoveGroup = 'normal' | 'degraded' | 'original'
 const moveOpen = ref(false)
-useVisibleArea(computed(() => confirmOpen.value || reportOpen.value || deleteOpen.value || moveOpen.value || !!error.value || !!notice.value))
-const pendingMove = ref<{ group: MoveGroup; target: string[]; rows: Account[]; skipped: number }>()
-const moveOptions = computed(() => ([
-  { group: 'normal', label: '全部移回正常', target: normalTargets.value, setting: '正常分组' },
-  { group: 'degraded', label: '全部移入降智', target: degradedTargets.value, setting: '降智目标分组' },
-] as const).map(option => {
-  const { target } = option
-  const rows = target.length ? selectedAccounts.value.filter(a => canMoveGroup(a, target)) : []
-  return {
-    ...option, rows,
-    hint: !target.length ? `请先在参数配置中选择${option.setting}` : rows.length ? `移入「${groupNames(target)}」` : '所选账户已在目标分组或暂不可移组',
+useVisibleArea(computed(() => !!error.value || !!notice.value))
+const pendingMove = ref<{ group: MoveGroup; target: string[]; rows: Account[]; skipped: number; missing: number; single: boolean }>()
+const moveOptions = computed(() => {
+  function fixed(group: 'normal' | 'degraded', label: string, target: string[], setting: string) {
+    const rows = target.length ? selectedAccounts.value.filter(a => canMoveGroup(a, target)) : []
+    return {
+      group, label, target, rows,
+      hint: !target.length ? `请先在参数配置中选择${setting}` : rows.length ? `移入「${groupNames(target)}」` : '所选账户已在目标分组或暂不可移组',
+    }
   }
-}))
-async function openMove(group: MoveGroup, target: string[], rows: Account[]) {
-  await measureVisibleArea()
-  pendingMove.value = { group, target, rows, skipped: selectedAccounts.value.length - rows.length }
+  const restore = manualOriginal.value
+    ? { group: 'original' as const, label: '全部移回原分组', target: [], hint: '按账户分别恢复原分组',
+        rows: selectedAccounts.value.filter(a => canMoveGroup(a, a.originalGroupIds)) }
+    : fixed('normal', '全部移回正常', normalTargets.value, '正常分组')
+  return [restore, fixed('degraded', '全部移入降智', degradedTargets.value, '降智目标分组')]
+})
+function openMove(group: MoveGroup, target: string[], candidates: Account[], single = false) {
+  const rows = group === 'original' ? candidates.filter(a => a.originalGroupIds !== undefined) : candidates
+  if (!rows.length) {
+    notice.value = ''
+    error.value = `${single ? candidates[0].email || candidates[0].name : '所选账户'} 无历史原分组信息，请核对账户分组。`
+    return
+  }
+  pendingMove.value = { group, target, rows, missing: candidates.length - rows.length, single, skipped: single ? 0 : selectedAccounts.value.length - rows.length }
   moveOpen.value = true
 }
 async function moveSelected() {
   const move = pendingMove.value
   if (!move) return
   await action(async () => {
-    const ids = move.rows.map(a => a.id)
+    const targets = new Map<string, string[]>()
+    const batches = new Map<string, { target: string[]; ids: string[] }>()
+    for (const row of move.rows) {
+      const target = move.group === 'original' ? row.originalGroupIds! : move.target
+      targets.set(row.id, target)
+      const key = JSON.stringify([...target].sort())
+      if (!batches.has(key)) batches.set(key, { target, ids: [] })
+      batches.get(key)!.ids.push(row.id)
+    }
     const updated = new Set<string>()
     let submitted = 0
     let failure = ''
     try {
       // CPR accepts at most 1000 distinct accounts in one transaction.
-      while (submitted < ids.length) {
-        const batch = ids.slice(submitted, submitted + 1000)
-        const result = await api.moveAccounts(batch, move.group, move.target)
-        for (const id of result.movedIds) updated.add(id)
-        submitted += batch.length
+      for (const { target, ids } of batches.values()) {
+        for (let start = 0; start < ids.length; start += 1000) {
+          const batch = ids.slice(start, start + 1000)
+          const result = await api.moveAccounts(batch, move.group, target)
+          for (const id of result.movedIds) updated.add(id)
+          submitted += batch.length
+        }
       }
     } catch (e) {
       failure = (e as Error).message
     }
     moveOpen.value = false
+    let rows: Account[]
     try {
-      await loadAccounts()
+      rows = await loadAccounts('verify')
     } catch (e) {
       throw new Error(`${failure} 无法核对移组结果，请刷新账户后确认。${(e as Error).message}`)
     }
-    const verified = new Set(accounts.value.filter(a => updated.has(a.id) && inGroups(a, move.target)).map(a => a.id))
+    const verified = new Set(rows.filter(a => updated.has(a.id) && inGroups(a, targets.get(a.id)!)).map(a => a.id))
     selected.value = selected.value.filter(id => !verified.has(id))
     const skipped = move.skipped + submitted - updated.size
-    const summary = `已将 ${verified.size} 个账户移入「${groupNames(move.target)}」${skipped ? `，跳过 ${skipped} 个` : ''}。`
+    const actionText = move.group === 'original'
+      ? (move.single ? '移回原分组' : '移回各自的原分组')
+      : `移入「${groupNames(move.target)}」`
+    const summary = `已将 ${verified.size} 个账户${actionText}${skipped ? `，跳过 ${skipped} 个` : ''}。`
     if (failure || updated.size !== verified.size) {
-      error.value = `${summary}${ids.length - submitted + updated.size - verified.size} 个账户未确认移组，请核对后重试。${failure}`
+      error.value = `${summary}${move.rows.length - submitted + updated.size - verified.size} 个账户未确认移组，请核对后重试。${failure}`
+    } else if (move.missing) {
+      error.value = summary + `${move.missing} 个账户无历史原分组信息。`
     } else {
       notice.value = summary
     }
@@ -489,12 +636,12 @@ async function moveSelected() {
 async function moveAccountGroup(a: Account, group: 'normal' | 'degraded', ids: string[]) {
   await action(async () => {
     const { moved } = await api.moveAccountGroup(a.id, group)
-    await loadAccounts()
+    await loadAccounts('verify')
     const name = a.email || a.name
     notice.value = moved ? `已将 ${name} 移入「${groupNames(ids)}」。` : `${name} 已在「${groupNames(ids)}」。`
   }, `move:${a.id}:${group}`)
 }
-async function retryGroup(id:string) { await action(async () => { await api.retryGroup(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }, 'retry-group') }
+async function retryGroup(id:string) { await action(async () => { await api.retryGroup(id); await refreshJobs(); await loadAccounts('verify'); if(report.value?.id===id) report.value=await api.report(id) }, 'retry-group') }
 // The toolbar shows its separator only once content scrolls beneath it.
 const sentinel = ref<HTMLElement>()
 let toolbarObserver: IntersectionObserver | undefined
@@ -503,7 +650,12 @@ onMounted(() => {
   toolbarObserver = new IntersectionObserver(([entry]) => { scrolled.value = !entry?.isIntersecting })
   toolbarObserver.observe(sentinel.value)
 })
-onMounted(async () => { document.addEventListener('visibilitychange',visibilityChanged); syncClock(); await load(); schedulePoll(0) })
+onMounted(() => {
+  document.addEventListener('visibilitychange', visibilityChanged)
+  syncClock()
+  void loadConfig()
+  void loadAccounts()
+})
 onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clearTimeout(timer); if(clockTimer) clearInterval(clockTimer); document.removeEventListener('visibilitychange',visibilityChanged) })
 </script>
 
@@ -519,9 +671,27 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
     </header>
 
     <ToastRegion :error="error" :notice="notice" @close-error="error=''" @close-notice="notice=''" />
-    <p v-if="loading" class="loading-line" role="status"><LoaderCircle :size="14" class="spin" aria-hidden="true" />正在读取账户与插件配置…</p>
+    <p v-if="configLoading" class="loading-line" role="status"><LoaderCircle :size="14" class="spin" aria-hidden="true" />正在读取插件配置…</p>
+    <div v-if="configError" class="notice review-actions tone-warning" role="alert">
+      <span>读取插件配置失败。{{ configError }}</span>
+      <ZButton size="small" @click="loadConfig">重试读取配置</ZButton>
+    </div>
+    <p v-if="firstLoad" class="loading-line" role="status"><LoaderCircle :size="14" class="spin" aria-hidden="true" />正在读取账户列表…</p>
+    <div v-if="accountsError" class="notice review-actions tone-warning" role="alert">
+      <span>读取账户列表失败。{{ accountsError }}</span>
+      <ZButton size="small" @click="loadAccounts()">重试读取账户</ZButton>
+    </div>
+    <p v-if="progressError" class="notice tone-warning" role="status">任务进度刷新失败，将自动重试。{{ progressError }}</p>
 
     <div v-if="tab==='accounts'" key="accounts" class="view">
+      <div v-if="config?.reviewTestGroup" class="notice review-actions tone-warning" role="status">
+        <TriangleAlert :size="15" /><span>升级后检测前移组和未降智自动移回已关闭。请核对待测试分组和正常分组。</span>
+        <ZButton size="small" @click="settingsSection='actions'; tab='settings'">核对待测试分组</ZButton>
+      </div>
+      <div v-if="config?.reviewScheduleActions" class="notice review-actions tone-warning" role="status">
+        <TriangleAlert :size="15" /><span>定时计划已改用全局检测参数，确认降智后自动移组当前{{ config.autoMoveGroup ? '开启' : '关闭' }}。</span>
+        <ZButton size="small" @click="settingsSection='actions'; tab='settings'">核对降智处理</ZButton>
+      </div>
       <section class="overview" aria-label="账户概览" :aria-busy="firstLoad || undefined">
         <button type="button" class="ov-tile ov-filter tone-primary" :class="{ active: listMode==='all' }" :aria-pressed="listMode==='all'" :aria-label="`全部账户 ${accounts.length}`" aria-describedby="ov-all-foot" @click="resultFilter='';queueOnly=false">
           <span class="ov-head"><span class="ov-icon"><Users :size="15" /></span><span class="ov-label">全部账户</span></span>
@@ -545,12 +715,22 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <span v-if="scheduleError" class="ov-foot text-warning" :title="scheduleError">{{ scheduleError }}</span>
         </div>
         <div class="ov-tile ov-status trigger-tile" :class="`tone-${triggerTone}`">
-          <span class="ov-head"><span class="ov-icon"><Zap :size="15" /></span><span class="ov-label">日志触发</span><span v-if="errorTrigger?.enabled" class="pill dot" :class="`tone-${triggerTone}`">{{ errorTrigger.error ? '异常' : '监听中' }}</span></span>
+          <span class="ov-head"><span class="ov-icon"><Zap :size="15" /></span><span class="ov-label">{{ errorTrigger?.passive ? '自动触发' : '日志触发' }}</span><span v-if="errorTrigger?.enabled" class="pill dot" :class="`tone-${triggerTone}`">{{ errorTrigger.error ? '异常' : '监听中' }}</span></span>
           <template v-if="errorTrigger?.enabled">
-            <span class="ov-value ov-codes" title="请求日志出现这些错误码时自动检测对应账户"><span v-for="c in errorTrigger.codes" :key="c" class="code-chip mono">{{ c }}</span></span>
+            <span class="ov-value ov-codes" title="命中任一条件时自动检测对应账户"><span v-if="errorTrigger.passive" class="code-chip">被动检测</span><span v-for="c in errorTrigger.codes" :key="c" class="code-chip mono">{{ c }}</span></span>
             <span v-if="errorTrigger.error" class="ov-foot text-warning" :title="errorTrigger.error"><TriangleAlert :size="12" aria-hidden="true" /> {{ errorTrigger.error }}</span>
-            <span v-else class="ov-foot" :title="errorTrigger.checkedAt ? `最近检查：${date(errorTrigger.checkedAt)}` : undefined">{{ errorTrigger.checkedAt ? `最近检查 ${when(errorTrigger.checkedAt)}` : '等待首次检查' }} · 累计触发 <b>{{ errorTrigger.matchedTotal }}</b> 次</span>
-            <span class="ov-foot last-hit" :title="errorTrigger.matchedAt ? `最近命中：${errorTrigger.matchedAccount || '—'} · ${errorTrigger.matchedCode} · ${date(errorTrigger.matchedAt)}` : undefined"><template v-if="errorTrigger.matchedAt"><span>最近命中</span><span class="hit-account">{{ errorTrigger.matchedAccount || '—' }}</span><span class="hit-code">· {{ errorTrigger.matchedCode }}</span><span>· {{ when(errorTrigger.matchedAt) }}</span></template><template v-else>暂无命中记录</template></span>
+            <span class="ov-foot trigger-stats tabular">
+              <span :title="date(errorTrigger.matchedAt)">最近触发 <b>{{ errorTrigger.matchedAt ? timeOfDay.format(errorTrigger.matchedAt) : '—' }}</b></span>
+              <span>累计触发 <b>{{ errorTrigger.matchedTotal }}</b> 次</span>
+            </span>
+            <button v-if="errorTrigger.matchedAt" type="button" class="ov-foot last-hit"
+              aria-haspopup="dialog" :title="`${errorTrigger.matchedAccount || '—'} · ${errorTrigger.matchedCode} · ${date(errorTrigger.matchedAt)}`"
+              @click="showLastHit">
+              <span class="hit-account">{{ errorTrigger.matchedAccount || '—' }}</span>
+              <span class="hit-field">{{ hitField }}</span>
+              <ChevronRight :size="13" aria-hidden="true" />
+            </button>
+            <span v-else class="ov-foot">暂无命中记录</span>
           </template>
           <template v-else>
             <span class="ov-value ov-text off">未开启</span>
@@ -574,7 +754,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
                 :title="option.hint" :disabled="busy || !option.rows.length"
                 @click="openMove(option.group, option.target, option.rows)">{{ option.label }}</ZButton>
             </div></Transition>
-            <ZButton :disabled="busy" :loading="pending==='refresh-accounts'" @click="action(loadAccounts,'refresh-accounts')"><template #icon><RefreshCw :size="15" /></template>刷新账户</ZButton>
+            <ZButton :disabled="busy || accountsLoading" :loading="accountsLoading" @click="loadAccounts()"><template #icon><RefreshCw :size="15" /></template>刷新账户</ZButton>
             <ZButton type="primary" :disabled="busy || !chosen.length" @click="openSubmit(chosen.map(a=>a.id))"><template #icon><Play :size="15" /></template>检测所选（{{ chosen.length }}）</ZButton>
           </div>
         </div>
@@ -586,9 +766,9 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <ZButton v-if="resultFilter || queueOnly" size="small" variant="text" @click="resultFilter='';queueOnly=false">清除结果筛选</ZButton>
         </div>
         <ZSelect v-model="mobileSort" class="mobile-sort" :options="mobileSortOptions" aria-label="账户排序" />
-        <ZTable class="account-table" :sort="accountSort" @sort-change="accountSort=$event" :columns="columns" :data="visible" :row-key="a=>a.id" :loading="loading" empty-text="没有匹配的账户">
+        <ZTable class="account-table" :sort="accountSort" @sort-change="accountSort=$event" :columns="columns" :data="visible" :row-key="a=>a.id" :loading="firstLoad" empty-text="没有匹配的账户">
           <template #empty>
-            <ZEmpty v-if="loadFailed" :icon="CircleAlert" title="无法读取账户" description="与宿主的连接没有返回数据，请稍后重新读取。" surface="none" class="table-empty"><template #action><ZButton size="small" :loading="loading" @click="retryLoad"><template #icon><RotateCcw :size="14" /></template>重新读取</ZButton></template></ZEmpty>
+            <ZEmpty v-if="accountsError" :icon="CircleAlert" title="无法读取账户" description="请重试读取账户列表。" surface="none" class="table-empty" />
             <ZEmpty v-else-if="accounts.length" :icon="SearchX" title="没有匹配的账户" description="调整搜索词或筛选条件后再试。" surface="none" class="table-empty"><template v-if="filtersActive" #action><ZButton size="small" @click="clearFilters">清除全部筛选</ZButton></template></ZEmpty>
             <ZEmpty v-else :icon="Users" title="暂无账户" description="在 CPR 中添加账户后，会在这里列出可检测的账户。" surface="none" class="table-empty" />
           </template>
@@ -598,7 +778,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <template #groups="{row}">
             <div class="tag-list">
               <span v-for="g in row.groups" :key="g.id" class="pill group-pill" :title="g.name"
-                :class="degradedGroupIds.has(g.id) ? 'tone-danger' : g.id === config?.triggerPendingGroupId ? 'test-group' : ''">{{ g.name }}</span>
+                :class="g.id === config?.targetGroupId ? 'tone-danger' : g.id === config?.pendingGroupId ? 'test-group' : ''">{{ g.name }}</span>
               <span v-if="!row.groups.length" class="cell-empty">未分组</span>
             </div>
           </template>
@@ -608,7 +788,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <div v-else-if="jobOf(row)" class="cell-stack">
               <div class="cell-line">
                 <span class="pill dot" :class="[`tone-${verdictTone(shownVerdict(jobOf(row)!))}`, { pulse: active(jobOf(row)) }]">{{ verdict(shownVerdict(jobOf(row)!)) }}</span>
-                <span v-if="jobOf(row)!.detectionMethod === 'audio'" class="cell-method">音频检测</span>
+                <span v-if="(jobOf(row)!.detectionMethod ?? 'fingerprint') !== 'fingerprint' || (jobOf(row)!.detectionMethods?.length ?? 0) > 1" class="cell-method">{{ (jobOf(row)!.detectionMethods ?? [jobOf(row)!.detectionMethod ?? 'fingerprint']).map(m => detectionMethodLabels[m]).join(' → ') }}</span>
                 <span v-if="jobOf(row)!.prediction" class="cand-inline" :class="{ 'is-degraded': degradedModels.has(jobOf(row)!.prediction!) }" :title="`最高候选 ${jobOf(row)!.prediction} · ${jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability)}`"><span class="mono">{{ jobOf(row)!.prediction }}</span><b class="tabular">{{ jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability) }}</b></span>
               </div>
               <span v-if="detailText(jobOf(row)!)" class="cell-sub live-progress" :class="detailClass(jobOf(row)!)" role="status" :title="detailText(jobOf(row)!)">{{ detailText(jobOf(row)!) }}</span>
@@ -625,7 +805,8 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <template #actions="{row}">
             <div class="row-actions">
               <ZButton size="small" :disabled="!canDetect(row) || busy" @click="openSubmit([row.id])">检测</ZButton>
-              <ZButton v-if="normalTargets.length" size="small" :disabled="!canMoveGroup(row, normalTargets)" :loading="pending===`move:${row.id}:normal`" :title="moveHint(row, normalTargets)" @click="moveAccountGroup(row, 'normal', normalTargets)">移回正常</ZButton>
+              <ZButton v-if="manualOriginal" size="small" :disabled="!canMoveGroup(row, row.originalGroupIds)" :title="row.originalGroupIds ? '移回「' + originalName(row.originalGroupIds) + '」' : '无历史原分组信息'" @click="openMove('original', [], [row], true)">移回原分组</ZButton>
+              <ZButton v-else-if="normalTargets.length" size="small" :disabled="!canMoveGroup(row, normalTargets)" :loading="pending===`move:${row.id}:normal`" :title="moveHint(row, normalTargets)" @click="moveAccountGroup(row, 'normal', normalTargets)">移回正常</ZButton>
               <ZButton v-if="degradedTargets.length" size="small" :disabled="!canMoveGroup(row, degradedTargets)" :loading="pending===`move:${row.id}:degraded`" :title="moveHint(row, degradedTargets)" @click="moveAccountGroup(row, 'degraded', degradedTargets)">移入降智</ZButton>
               <ZButton v-if="jobOf(row)" size="small" variant="text" :disabled="busy" :loading="pending===`report:${jobOf(row)!.id}`" @click="openReport(jobOf(row)!.id)">报告</ZButton>
             </div>
@@ -637,6 +818,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           <span class="queue-actions">
             <ZButton v-if="manualJobs" size="small" :disabled="busy" :loading="pending==='cancel:manual'" @click="cancel(undefined,'manual')"><template #icon><Square :size="12" /></template>停止手动队列</ZButton>
             <ZButton v-if="scheduledJobs" size="small" :disabled="busy" :loading="pending==='cancel:schedule'" @click="cancel(undefined,'schedule')"><template #icon><Square :size="12" /></template>停止自动队列</ZButton>
+            <ZButton v-if="passiveJobs" size="small" :disabled="busy" :loading="pending==='cancel:passive'" @click="cancel(undefined,'passive')"><template #icon><Square :size="12" /></template>停止被动触发队列</ZButton>
             <ZButton v-if="triggeredJobs" size="small" :disabled="busy" :loading="pending==='cancel:error_code'" @click="cancel(undefined,'error_code')"><template #icon><Square :size="12" /></template>停止日志触发队列</ZButton>
           </span>
         </div></Transition>
@@ -644,7 +826,8 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
     </div>
 
     <div v-else-if="tab==='settings' && config && banks" key="settings" class="view">
-    <Settings :key="settingsKey" :pending="pending" v-model:section="settingsSection" :config="config" :revision="revision" :banks="banks" :keys="keys" :accounts="accounts" :groups="allGroups" :selected="selected" :schedule-states="scheduleStates" @run="runPlan" @downgrade="downgrade" :next-due="nextDue" :schedule-error="scheduleError" :error-trigger="errorTrigger" :busy="busy" @save="save" @bank="bank" @error="error=$event" />
+    <Settings :key="settingsKey" :pending="pending" v-model:section="settingsSection"
+      v-model:fingerprint-open="fingerprintOpen" v-model:general-open="generalOpen" :config="config" :revision="revision" :banks="banks" :keys="keys" :accounts="accounts" :accounts-ready="accountsReady" :groups="allGroups" :selected="selected" :schedule-states="scheduleStates" @run="runPlan" @downgrade="downgrade" :next-due="nextDue" :schedule-error="scheduleError" :error-trigger="errorTrigger" :busy="busy" @save="save" @bank="bank" @error="error=$event" />
     </div>
 
     <div v-else-if="tab==='history'" key="history" class="view">
@@ -699,7 +882,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             </div>
           </template>
           <template #model="{row}">
-            <span v-if="row.detectionMethod === 'audio'" class="src-pill">音频检测</span>
+            <span v-if="(row.detectionMethod ?? 'fingerprint') !== 'fingerprint' || (row.detectionMethods?.length ?? 0) > 1" class="src-pill">{{ (row.detectionMethods ?? [row.detectionMethod ?? 'fingerprint']).map(m => detectionMethodLabels[m]).join(' → ') }}</span>
             <div v-else-if="row.prediction" class="cand" :class="{ 'is-degraded': degradedModels.has(row.prediction) }">
               <span class="cand-name mono" :title="row.prediction">{{ row.prediction }}</span>
               <span class="cand-meter"><span class="meter" aria-hidden="true"><i :style="{ width: `${(row.probability ?? 0) * 100}%` }" /></span><b class="tabular">{{ row.probability == null ? '仅排名' : percent(row.probability) }}</b></span>
@@ -718,47 +901,70 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
       </section>
     </div>
 
-    <ZDialog v-model="moveOpen" title="确认批量移组" width="32rem" :close-on-click-modal="!busy">
+    <Observations v-else-if="tab==='observations'" :accounts="accounts" :error-trigger="errorTrigger" @error="error=$event" />
+
+    <ViewportDialog v-model="hitOpen" title="最近命中" width="25rem">
+      <dl v-if="lastHit" class="rpt-kv">
+        <div><dt>账户</dt><dd class="selectable">{{ lastHit.matchedAccount || '—' }}</dd></div>
+        <div><dt>命中条件</dt><dd class="selectable">{{ lastHit.matchedCode ?? '—' }}</dd></div>
+        <div><dt>命中时间</dt><dd>{{ date(lastHit.matchedAt) }}</dd></div>
+      </dl>
+      <template #footer><ZButton @click="hitOpen=false">关闭</ZButton></template>
+    </ViewportDialog>
+
+    <ViewportDialog v-model="moveOpen" :title="pendingMove?.single ? '确认移回原分组' : '确认批量移组'" width="32rem" :close-on-click-modal="!busy">
       <div v-if="pendingMove" class="dlg">
-        <p class="dlg-lead">将已选的 <b>{{ pendingMove.rows.length }}</b> 个账户移入「<b>{{ groupNames(pendingMove.target) }}</b>」。</p>
-        <div class="dlg-accounts">
-          <span v-for="a in pendingMove.rows.slice(0, 6)" :key="a.id" class="pill group-pill">{{ a.email || a.name }}</span>
-          <span v-if="pendingMove.rows.length > 6" class="pill tone-neutral">另 {{ pendingMove.rows.length - 6 }} 个</span>
-        </div>
-        <p v-if="pendingMove.skipped" class="help">另有 {{ pendingMove.skipped }} 个账户已在目标分组或暂不可移组，将跳过。</p>
-        <div class="notice tone-warning"><TriangleAlert :size="15" /><span>目标分组将替换账户的全部原分组，调度状态保持不变。</span></div>
+        <template v-if="pendingMove.group === 'original'">
+          <p class="dlg-lead">将 <b>{{ pendingMove.rows.length }}</b> 个账户移回以下原分组。</p>
+          <dl class="original-targets">
+            <div v-for="a in pendingMove.rows" :key="a.id">
+              <dt>{{ a.email || a.name }}</dt><dd>{{ originalName(a.originalGroupIds!) }}</dd>
+            </div>
+          </dl>
+        </template>
+        <template v-else>
+          <p class="dlg-lead">将已选的 <b>{{ pendingMove.rows.length }}</b> 个账户移入「<b>{{ groupNames(pendingMove.target) }}</b>」。</p>
+          <div class="dlg-accounts">
+            <span v-for="a in pendingMove.rows.slice(0, 6)" :key="a.id" class="pill group-pill">{{ a.email || a.name }}</span>
+            <span v-if="pendingMove.rows.length > 6" class="pill tone-neutral">另 {{ pendingMove.rows.length - 6 }} 个</span>
+          </div>
+        </template>
+        <p v-if="pendingMove.missing" class="help text-danger">另有 {{ pendingMove.missing }} 个账户无历史原分组信息，将跳过。</p>
+        <p v-if="pendingMove.skipped > pendingMove.missing" class="help">另有 {{ pendingMove.skipped - pendingMove.missing }} 个账户已在目标分组或暂不可移组，将跳过。</p>
+        <div class="notice tone-warning"><TriangleAlert :size="15" /><span>目标分组将替换账户的全部当前分组，调度状态保持不变。</span></div>
       </div>
       <template #footer><ZButton :disabled="busy" @click="moveOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='move-selected'" :disabled="busy" @click="moveSelected">确认移组</ZButton></template>
-    </ZDialog>
+    </ViewportDialog>
 
-    <ZDialog v-model="confirmOpen" title="开始账户检测" width="34rem" :close-on-click-modal="!busy">
+    <ViewportDialog v-model="confirmOpen" title="开始账户检测" width="34rem" :close-on-click-modal="!busy">
       <div class="dlg">
         <div class="dlg-summary">
           <div class="dlg-count"><b class="tabular">{{ confirmIds.length }}</b><span>个账户</span></div>
           <dl class="dlg-facts">
-            <div><dt>请求模型</dt><dd class="mono">{{ config?.detectionMethod === 'audio' ? 'gpt-6.3-astra' : config?.requestModel || '—' }}</dd></div>
+            <div><dt>请求模型</dt><dd class="mono">{{ config ? checkModels(config) : '—' }}</dd></div>
             <div><dt>计量 Key</dt><dd>{{ keyName }}</dd></div>
           </dl>
         </div>
         <div v-if="confirmAccounts.length" class="dlg-accounts"><span v-for="(name,i) in confirmAccounts.slice(0,6)" :key="i" class="pill group-pill">{{ name }}</span><span v-if="confirmAccounts.length > 6" class="pill tone-neutral">另 {{ confirmAccounts.length - 6 }} 个</span></div>
-        <ul class="dlg-notes"><li v-if="config?.detectionMethod === 'audio'">音频检测每轮发送一次 10 ms WAV，失败后最多重试 {{ config.failureRetries }} 次。</li><li v-else>每轮 {{ config?.challengesPerRound ?? 1 }} 个挑战，每个挑战失败后最多重试 {{ config?.failureRetries ?? 4 }} 次。</li><li>提交后立即请求执行，离开页面后后台会继续处理排队任务。</li></ul>
+        <ul class="dlg-notes"><li>检测顺序 · {{ methodNames(config) }}</li><li v-if="config?.confirmationMethod">疑似降智时追加复检 · {{ detectionMethodLabels[config.confirmationMethod] }}</li><li>提交后立即请求执行，离开页面后后台会继续处理排队任务。</li></ul>
+        <div v-if="config?.moveBeforeDetection" class="notice tone-warning"><TriangleAlert :size="15" /><span>检测前将移入 {{ groupName(config.pendingGroupId) }}，替换原有分组。{{ config.autoRestore ? '明确未降智后移回 ' + restoreLabel(config) + '。' : '未启用自动移回。' }}</span></div>
         <div v-if="config?.autoDisable" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后自动关闭该账户调度。</span></div>
         <div v-if="config?.autoMoveGroup" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后移入 {{ allGroups.find(g=>g.id===config?.targetGroupId)?.name || config?.targetGroupId }}，替换原有分组。</span></div>
-        <div v-if="muteTouched" class="notice tone-info" role="status"><CircleCheck :size="15" aria-hidden="true" /><span v-if="config?.skipDetectConfirm">已设为不再弹出，以后点击检测会直接加入队列。如需再次开启，请前往「参数配置 → 检测请求」，打开「手动检测前弹出确认窗口」并保存。</span><span v-else>已恢复，检测前会继续弹出此窗口。</span></div>
+        <div v-if="muteTouched" class="notice tone-info" role="status"><CircleCheck :size="15" aria-hidden="true" /><span v-if="config?.skipDetectConfirm">已设为不再弹出，以后点击检测会直接加入队列。如需再次开启，请前往「参数配置 → 触发方式 → 手动触发」，打开「手动检测前弹出确认窗口」并保存。</span><span v-else>已恢复，检测前会继续弹出此窗口。</span></div>
         <div v-if="error" class="notice tone-danger"><CircleAlert :size="15" aria-hidden="true" /><span>{{ error }}</span></div>
       </div>
       <template #footer><ZButton class="dlg-mute" :loading="pending==='mute-confirm'" :disabled="busy" @click="toggleConfirm">{{ config?.skipDetectConfirm ? '恢复弹出' : '不再弹出' }}</ZButton><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :loading="pending==='submit'" :disabled="busy" @click="submit">加入检测队列</ZButton></template>
-    </ZDialog>
+    </ViewportDialog>
 
-    <ZDialog v-model="deleteOpen" title="删除检测历史" width="32rem" :close-on-click-modal="!busy">
+    <ViewportDialog v-model="deleteOpen" title="删除检测历史" width="32rem" :close-on-click-modal="!busy">
       <div class="dlg">
         <div class="dlg-lead">确定删除已选的 <b class="tabular">{{ deleteIds.length }}</b> 条检测记录？</div>
         <ul class="dlg-notes"><li>只删除历史与报告，不会恢复已停用账户，也不会改变账户分组或调度状态。</li><li>正在执行或等待关闭调度、移组的记录不会被删除。</li></ul>
       </div>
       <template #footer><ZButton :disabled="busy" @click="deleteOpen=false">取消</ZButton><ZButton type="danger" :loading="pending==='delete-selected'" :disabled="busy" @click="removeSelected">删除 {{ deleteIds.length }} 条</ZButton></template>
-    </ZDialog>
+    </ViewportDialog>
 
-    <ZDialog v-model="reportOpen" title="检测报告" width="60rem">
+    <ViewportDialog v-model="reportOpen" title="检测报告" width="60rem">
       <div v-if="report" class="rpt">
         <section class="rpt-summary">
           <div class="rpt-who">
@@ -785,33 +991,34 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             <div v-if="detailText(report)" class="rpt-status" :class="detailClass(report)" role="status" aria-live="polite">{{ detailText(report) }}</div>
           </div>
           <dl class="rpt-facts">
-            <div><dt>请求模型</dt><dd class="mono" :title="report.config.requestModel">{{ report.config.requestModel }}</dd></div>
-            <div><dt>检查方法</dt><dd>{{ report.config.detectionMethod === 'audio' ? '音频检测' : '指纹检测' }}</dd></div>
+            <div><dt>请求模型</dt><dd class="mono request-models">{{ checkModels(report.config) }}</dd></div>
+            <div><dt>检测顺序</dt><dd>{{ methodNames(report.config) }}</dd></div>
+            <div v-if="report.config.confirmationMethod"><dt>确认复检</dt><dd>{{ detectionMethodLabels[report.config.confirmationMethod] }}</dd></div>
+            <div v-if="report.triggerGroupVerified"><dt>检测前已移入</dt><dd>{{ groupName(report.config.pendingGroupId) }}</dd></div>
+            <div v-if="report.verdict==='no_match' && report.groupState==='moved'"><dt>已移回</dt><dd>{{ restoreLabel(report.config, report.originalGroupIds) }}</dd></div>
             <div><dt>检测轮次</dt><dd class="tabular">{{ report.rounds.length }} 轮</dd></div>
             <div><dt>采样尝试</dt><dd class="tabular">{{ report.attempts.length }} 次</dd></div>
-            <div v-if="!audioReport"><dt>指纹库</dt><dd class="mono" :title="report.bankHash ?? undefined">{{ report.bankCommit?.slice(0,12) || '—' }}</dd></div>
+            <div v-if="usesDetectionMethod(report.config, 'fingerprint')"><dt>指纹库</dt><dd class="mono" :title="report.bankHash ?? undefined">{{ report.bankCommit?.slice(0,12) || '—' }}</dd></div>
             <div><dt>{{ report.finishedAt ? '完成时间' : '创建时间' }}</dt><dd class="tabular" :title="date(report.finishedAt || report.createdAt)">{{ when(report.finishedAt || report.createdAt) }}</dd></div>
           </dl>
         </section>
 
-        <section v-if="report.trigger" class="rpt-trigger" aria-label="触发来源">
-          <div class="rpt-trigger-head"><Zap :size="15" aria-hidden="true" /><b>触发来源</b><span class="pill tone-warning trigger-code">{{ typeof report.trigger.code === 'number' ? `HTTP ${report.trigger.code}` : report.trigger.code }}</span><span class="rpt-trigger-time" :title="date(report.trigger.observedAt)">{{ when(report.trigger.observedAt) }}观察到</span></div>
-          <dl class="rpt-kv">
-            <div v-if="report.triggerGroupVerified"><dt>检测前已移入</dt><dd>{{ groupName(report.config.triggerPendingGroupId) }}</dd></div>
-            <div v-if="report.verdict==='no_match' && report.groupState==='moved'"><dt>已移回</dt><dd>{{ groupNames(normalGroups(report.config)) }}</dd></div>
-            <div><dt>请求 ID</dt><dd class="mono selectable">{{ report.trigger.requestId || '—' }}</dd></div>
-            <div v-if="report.trigger.message"><dt>错误信息</dt><dd>{{ report.trigger.message }}</dd></div>
-          </dl>
-        </section>
+        <TriggerDetails v-if="report.trigger" :trigger="report.trigger" :source="report.source" :when="when(report.trigger.observedAt)" />
 
         <div v-if="report.disableState==='failed'" class="notice tone-danger rpt-action"><CircleAlert :size="16" aria-hidden="true" /><span>关闭调度操作失败：{{ report.disableError || '请检查宿主状态' }}</span><ZButton size="small" :disabled="busy" :loading="pending==='retry-disable'" @click="retryDisable(report.id)"><template #icon><RotateCcw :size="13" /></template>重试关闭调度</ZButton></div>
         <div v-if="report.groupState==='failed'" class="notice tone-danger rpt-action"><CircleAlert :size="16" aria-hidden="true" /><span>移组操作失败：{{ report.groupError || '请检查宿主状态' }}</span><ZButton size="small" :disabled="busy" :loading="pending==='retry-group'" @click="retryGroup(report.id)"><template #icon><RotateCcw :size="13" /></template>重试移入分组</ZButton></div>
 
         <section class="rpt-section">
+          <dl v-if="report.methodResults?.length" class="rpt-kv">
+            <div v-for="(result, i) in report.methodResults" :key="i">
+              <dt>{{ result.confirmation ? '复检 · ' : '' }}{{ detectionMethodLabels[result.method] }}</dt>
+              <dd>{{ result.message }}</dd>
+            </div>
+          </dl>
           <div class="rpt-section-head">
-            <h3>{{ audioReport ? '音频检测依据' : currentRound && !currentRound.score ? '旧版检测记录' : rankingOnly ? '模型排名' : '模型概率' }}</h3>
+            <h3>{{ roundMethod === 'audio' ? '音频检测依据' : roundMethod === 'top_p' ? '上游 top_p' : currentRound && !currentRound.score ? '旧版检测记录' : rankingOnly ? '模型排名' : '模型概率' }}</h3>
             <span v-if="currentRound?.score" class="rpt-families"><span v-for="f in currentRound.score.families" :key="f.family" class="pill tone-neutral">{{ f.display_name }} <b class="tabular">{{ percent(f.probability) }}</b></span></span>
-            <ZSelect v-if="report.rounds.length" v-model="roundIndex" class="rpt-round" :options="report.rounds.map((r,i)=>({value:i,label:`第${r.number}轮 · ${verdict(r.verdict)} · ${date(r.finishedAt)}`}))" aria-label="报告轮次" />
+            <ZSelect v-if="report.rounds.length" v-model="roundIndex" class="rpt-round" :options="report.rounds.map((r,i)=>({value:i,label:`第${r.number}轮 · ${r.confirmation ? '复检 ' : ''}${r.method ? detectionMethodLabels[r.method] + ' · ' : ''}${r.verdict === 'degraded' ? '命中降智信号' : verdict(r.verdict)} · ${date(r.finishedAt)}`}))" aria-label="报告轮次" />
           </div>
           <template v-if="currentRound?.score">
             <div class="prob-list">
@@ -827,6 +1034,7 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
             </div>
           </template>
           <div v-else-if="currentRound?.audio" class="rpt-empty">{{ audioLabels[currentRound.audio] }}</div>
+          <div v-else-if="roundMethod === 'top_p' && currentRound" class="rpt-empty">{{ currentRound.topP == null ? '上游未返回有效的 top_p 数值' : `top_p = ${currentRound.topP === 1 ? '1.0' : currentRound.topP}` }}</div>
           <div v-else-if="currentRound" class="rpt-empty">此轮没有模型指纹评分，请重新检测以获取当前结果。</div>
           <div v-else class="rpt-empty">尚无完整轮次结果。</div>
         </section>
@@ -847,7 +1055,8 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
               <li v-for="(a,i) in report.attempts" :key="i" class="attempt" :class="{ failed: !!a.error }">
                 <span class="attempt-icon"><CircleAlert v-if="a.error" :size="15" /><CircleCheck v-else :size="15" /></span>
                 <div class="attempt-main">
-                  <div class="attempt-line"><span class="attempt-result">{{ a.error || (a.diagnostics?.audio ? audioLabels[a.diagnostics.audio] : report.config.reasoningEffort === 'disabled' ? '旧版请求记录' : a.diagnostics?.partial ? '已接纳部分结果（样本校验通过）' : '有效样本') }}</span><time class="tabular">{{ date(a.at) }}</time></div>
+                  <div class="attempt-line"><span class="attempt-result">{{ a.error || (a.diagnostics?.method === 'top_p' ? '已读取上游响应' : a.diagnostics?.audio ? audioLabels[a.diagnostics.audio] : report.config.reasoningEffort === 'disabled' ? '旧版请求记录' : a.diagnostics?.partial ? '已接纳部分结果（样本校验通过）' : '有效样本') }}</span><time class="tabular">{{ date(a.at) }}</time></div>
+                  <div v-if="a.diagnostics?.method" class="attempt-meta"><span>{{ detectionMethodLabels[a.diagnostics.method] }}</span><span v-if="a.diagnostics.topP != null">top_p = {{ a.diagnostics.topP === 1 ? '1.0' : a.diagnostics.topP }}</span></div>
                   <div v-if="a.diagnostics?.failure" class="attempt-meta">
                     <span v-if="a.diagnostics.failure.classification">失败分类 · <code>{{ a.diagnostics.failure.classification }}</code></span>
                     <span v-if="a.diagnostics.failure.code">错误码 · <code>{{ a.diagnostics.failure.code }}</code></span>
@@ -861,6 +1070,6 @@ onUnmounted(() => { disposed=true; toolbarObserver?.disconnect(); if(timer) clea
           </details>
         </div>
       </div>
-    </ZDialog>
+    </ViewportDialog>
   </main>
 </template>

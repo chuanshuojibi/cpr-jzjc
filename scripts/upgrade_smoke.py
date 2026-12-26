@@ -74,15 +74,31 @@ def main():
             cross_engine = "format" not in before["banks"]["active"]
             new_models = {m["id"] for m in after["banks"]["active"]["models"]}
             for key, value in before["config"].items():
-                if key == "schedule" and after["config"].get("schedules"):
+                # Only pre-multi-plan versions need the legacy schedule mapped.
+                # Otherwise compare both the empty legacy slot and saved plans as-is.
+                if key == "schedule" and not before["config"].get("schedules") and after["config"].get("schedules"):
                     plan = after["config"]["schedules"][0]
                     equivalent(value, plan["schedule"])
-                    assert plan["detection"]["keyId"] == cfg["keyId"]
-                    assert not plan["autoRestore"]
+                    assert "detection" not in plan and after["config"]["keyId"] == cfg["keyId"]
+                    assert "autoRestore" not in plan
+                elif key in ("triggerPendingGroupId","triggerAutoRestore"):
+                    assert not after["config"].get("moveBeforeDetection") and not after["config"].get("autoRestore")
+                    if key == "triggerPendingGroupId" and value:
+                        assert after["config"]["pendingGroupId"] == value
+                elif key == "schedules":
+                    expected = [{k: v for k, v in p.items() if k not in ("detection","autoRestore")} for p in value]
+                    equivalent(expected, after["config"][key])
+                    if any("detection" in p for p in value):
+                        assert after["config"]["reviewScheduleActions"]
                 elif cross_engine and key == "degradedModels":
                     assert after["config"][key] == [m for m in value if m in new_models] or (not any(m in new_models for m in value)), (value, after["config"][key])
                 elif cross_engine and key == "aliases":
                     assert after["config"][key] == {k: v for k, v in value.items() if v in new_models}
+                elif key == "passive" and "mode" in value and "rules" in after["config"][key]:
+                    passive = after["config"][key]
+                    assert not passive["enabled"], "upgrade must not turn on metered rechecks"
+                    assert "restrictOnDegraded" not in passive and "degradedThreshold" not in passive
+                    assert passive["rules"][0]["safety"] == ("off" if value["mode"] == "top_p" else "auto")
                 elif key == "retentionDays":
                     # 1.7.1 fixes history retention to the most recent three days.
                     assert value in (3,47) and after["config"][key] == 3, (value, after["config"][key])

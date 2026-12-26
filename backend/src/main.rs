@@ -6,6 +6,7 @@ mod lmfpd;
 mod management;
 mod manager;
 mod metrics;
+mod passive;
 mod progress;
 use gateway_plugin_sdk::{
     CallBudgets, Manifest, PluginFault, Stage,
@@ -41,8 +42,10 @@ fn cancel_source(body: &Value) -> Result<Option<&str>, PluginFault> {
     match body.get("source").filter(|value| !value.is_null()) {
         None => Ok(None),
         Some(value) => match value.as_str() {
-            Some(source @ ("manual" | "schedule" | "error_code")) => Ok(Some(source)),
-            _ => Err(host::fault("检测来源必须为 manual、schedule 或 error_code")),
+            Some(source @ ("manual" | "schedule" | "error_code" | "passive")) => Ok(Some(source)),
+            _ => Err(host::fault(
+                "检测来源必须为 manual、schedule、error_code 或 passive",
+            )),
         },
     }
 }
@@ -51,6 +54,8 @@ fn registration() -> ManagementRegistration {
     let routes = [
         ("GET", "api/bootstrap"),
         ("GET", "api/ops-summary"),
+        ("GET", "api/passive"),
+        ("POST", "api/passive/reset"),
         ("GET", "api/accounts"),
         ("GET", "api/models"),
         ("GET", "api/jobs"),
@@ -67,6 +72,7 @@ fn registration() -> ManagementRegistration {
         ("POST", "api/retry-disable"),
         ("POST", "api/retry-group"),
         ("POST", "api/move-normal"),
+        ("POST", "api/move-original"),
         ("POST", "api/move-degraded"),
         ("POST", "api/banks/check"),
         ("POST", "api/banks/apply"),
@@ -97,33 +103,125 @@ fn registration() -> ManagementRegistration {
         pages: vec![ManagementPage {
             id: "modeltrace-health".into(),
             title: "账号降智检测".into(),
-            description: None,
+            description: Some(concat!("v", env!("CARGO_PKG_VERSION"), " · Powered by Tau").into()),
             entry: "web/index.html".into(),
             icon: None,
         }],
         callbacks: vec![],
     }
 }
+
+// Always acquire the queue before state when both are needed. The single
+// queue owner can release state during model I/O without admitting a second
+// dispatcher, maintenance pass or job mutation.
+struct Runtime {
+    queue: Mutex<()>,
+    state: Mutex<manager::Manager>,
+}
+
+fn query(request: &ManagementRequest, key: &str) -> String {
+    url::form_urlencoded::parse(request.query.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default()
+}
+
 async fn handle(
-    m: &mut manager::Manager,
+    runtime: &Runtime,
     call: TypedCall<ManagementRequest>,
+    busy_on_arrival: &std::collections::BTreeSet<String>,
 ) -> Result<Value, PluginFault> {
     let h = &call.host;
-    m.load(h).await?;
-    let query = |key: &str| {
-        url::form_urlencoded::parse(call.request.query.as_bytes())
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_default()
-    };
+    let route = (call.request.method.as_str(), call.request.path.as_str());
+    if matches!(route, ("GET", "api/accounts" | "api/passive")) {
+        let monitor = {
+            let mut m = runtime.state.lock().await;
+            m.load(h).await?;
+            m.passive.clone()
+        };
+        if route.1 == "api/passive" {
+            if query(&call.request, "pageOffset").is_empty() {
+                monitor.refresh_scope(h).await;
+            }
+            return Ok(monitor.status());
+        }
+        let offset = query(&call.request, "offset").parse::<usize>().unwrap_or(0);
+        let rows = monitor.accounts(h).await?;
+        let end = offset.saturating_add(500).min(rows.len());
+        if offset > rows.len() {
+            return Err(host::fault("账户分页位置无效，请刷新"));
+        }
+        let accounts = manager::Manager::account_page(h, &rows[offset..end]).await?;
+        return Ok(
+            json!({"accounts":accounts,"nextOffset":if end<rows.len(){Some(end)}else{None}}),
+        );
+    }
+    if route == ("GET", "api/bootstrap") {
+        let keys = host::keys(h).await?;
+        let groups = host::groups(h).await?;
+        let mut m = runtime.state.lock().await;
+        m.load(h).await?;
+        return Ok(
+            json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":keys,"groups":groups,"jobs":m.summaries(),"scheduleStates":m.control.schedule_states,"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()}),
+        );
+    }
+
+    if route == ("GET", "api/models") {
+        let models: gateway_plugin_sdk::call::host::ModelListResult = host::meta(
+            h,
+            "host.models.list",
+            json!({
+                "client_key_id":query(&call.request, "keyId"), "protocol":"openai",
+                "client_version":concat!("modeltrace-health/", env!("CARGO_PKG_VERSION"))
+            }),
+        )
+        .await?;
+        return Ok(json!({"models": models.models}));
+    }
+
     let body: Value = if call.payload.is_empty() {
         json!({})
     } else {
         serde_json::from_slice(&call.payload).map_err(|_| host::fault("请求JSON格式无效"))?
     };
+    let settings = matches!(route, ("POST", "api/config" | "api/config/preview"));
+    let _queue = if settings {
+        None
+    } else {
+        Some(runtime.queue.lock().await)
+    };
+    let mut m = runtime.state.lock().await;
+    m.load(h).await?;
+    if route == ("POST", "api/config") {
+        let cfg = serde_json::from_value(body["config"].clone())
+            .map_err(|_| host::fault("配置字段格式无效"))?;
+        let revision = body["revision"]
+            .as_u64()
+            .ok_or_else(|| host::fault("缺少配置版本"))?;
+        return manager::Manager::set_config(m, h, cfg, revision).await;
+    }
+    let mut guard = ReloadOnCancel {
+        flag: m.reload_flag(),
+        armed: true,
+    };
+    let result = handle_locked(&mut m, call, body, busy_on_arrival).await;
+    guard.armed = false;
+    if result.is_err() && !settings {
+        m.loaded = false;
+    }
+    result
+}
+
+async fn handle_locked(
+    m: &mut manager::Manager,
+    call: TypedCall<ManagementRequest>,
+    body: Value,
+    busy_on_arrival: &std::collections::BTreeSet<String>,
+) -> Result<Value, PluginFault> {
+    let h = &call.host;
     match (call.request.method.as_str(), call.request.path.as_str()) {
         ("GET", "api/ops-summary") => {
-            let offset = query("offset").parse::<usize>().unwrap_or(0);
+            let offset = query(&call.request, "offset").parse::<usize>().unwrap_or(0);
             let mut by_id = std::collections::BTreeMap::new();
             for (job, _) in &m.jobs {
                 let row = by_id
@@ -151,33 +249,25 @@ async fn handle(
                 json!({"version":1,"at":host::now(),"metrics":(offset==0).then(metrics::sample),"total":total,"items":by_id.into_values().skip(offset).take(100).collect::<Vec<_>>() }),
             )
         }
-        ("GET", "api/bootstrap") => Ok(
-            json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":host::keys(h).await?,"groups":host::groups(h).await?,"jobs":m.summaries(),"scheduleStates":m.control.schedule_states,"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()}),
-        ),
-        ("GET", "api/accounts") => {
-            let offset = query("offset").parse::<usize>().unwrap_or(0);
-            let rows = host::accounts(h).await?;
-            let end = (offset + 500).min(rows.len());
-            if offset > rows.len() {
-                return Err(host::fault("账户分页位置无效，请刷新"));
-            }
-            Ok(
-                json!({"accounts":&rows[offset..end],"nextOffset":if end<rows.len(){Some(end)}else{None}}),
-            )
-        }
-        ("GET", "api/models") => {
-            let models:gateway_plugin_sdk::call::host::ModelListResult=host::meta(h,"host.models.list",json!({"client_key_id":query("keyId"),"protocol":"openai","client_version":concat!("modeltrace-health/", env!("CARGO_PKG_VERSION"))})).await?;
-            Ok(json!({"models":models.models}))
+        ("POST", "api/passive/reset") => {
+            let account = body["accountId"]
+                .as_str()
+                .ok_or_else(|| host::fault("缺少账户 ID"))?;
+            let request = body["requestId"]
+                .as_str()
+                .ok_or_else(|| host::fault("缺少观测 ID"))?;
+            m.passive.reset(h, account, request).await?;
+            Ok(json!({"ok":true}))
         }
         ("GET", "api/progress") => m
             .progress
-            .read(Some(query("since").as_str()), true)
+            .read(Some(query(&call.request, "since").as_str()), true)
             .ok_or_else(|| host::fault("进度尚未准备")),
         ("GET", "api/jobs") => Ok(
             json!({"jobs":m.summaries(),"banks":m.bank_status(),"scheduleStates":m.control.schedule_states,"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"errorTrigger":m.trigger_status()}),
         ),
         ("GET", "api/report") => {
-            let id = query("id");
+            let id = query(&call.request, "id");
             let j = &m
                 .jobs
                 .iter()
@@ -190,24 +280,13 @@ async fn handle(
             value.as_object_mut().unwrap().remove("pendingOutcome");
             Ok(value)
         }
-        ("POST", "api/config") => {
-            let cfg = serde_json::from_value(body["config"].clone())
-                .map_err(|_| host::fault("配置字段格式无效"))?;
-            m.set_config(
-                h,
-                cfg,
-                body["revision"]
-                    .as_u64()
-                    .ok_or_else(|| host::fault("缺少配置版本"))?,
-            )
-            .await?;
-            Ok(json!({"revision":m.control.config_revision,"config":m.control.config}))
-        }
         ("POST", "api/config/preview") => {
             let mut config = body["config"].clone();
             domain::Config::strip_legacy_mode(&mut config);
+            let had_settings = config.get("passive").is_some();
             let mut cfg: domain::Config =
                 serde_json::from_value(config).map_err(|_| host::fault("配置字段格式无效"))?;
+            cfg.migrate_passive(had_settings);
             cfg.migrate_schedule();
             cfg.normalize_normal_groups();
             cfg.validate(
@@ -228,6 +307,7 @@ async fn handle(
                 h,
                 body["id"].as_str().unwrap_or_default(),
                 body["requestId"].as_str().unwrap_or_default(),
+                busy_on_arrival,
             )
             .await
         }
@@ -246,9 +326,7 @@ async fn handle(
             let id = body["requestId"]
                 .as_str()
                 .ok_or_else(|| host::fault("缺少提交ID"))?;
-            Ok(
-                json!({"submitted":m.submit(h,ids,id,"manual",body["allowDisabled"].as_bool().unwrap_or(false)).await?}),
-            )
+            Ok(json!({"submitted":m.submit(h,ids,id,busy_on_arrival,body["allowDisabled"].as_bool().unwrap_or(false)).await?}))
         }
         ("POST", "api/cancel") => {
             m.cancel(h, body["id"].as_str(), cancel_source(&body)?)
@@ -291,8 +369,12 @@ async fn handle(
             m.move_group(h, i).await?;
             Ok(json!({"ok":true}))
         }
-        ("POST", path @ ("api/move-normal" | "api/move-degraded")) => {
-            let to_degraded = path == "api/move-degraded";
+        ("POST", path @ ("api/move-normal" | "api/move-degraded" | "api/move-original")) => {
+            let destination = match path {
+                "api/move-original" => manager::Destination::Original,
+                "api/move-degraded" => manager::Destination::Degraded,
+                _ => manager::Destination::Normal,
+            };
             if let Some(ids) = body.get("accountIds") {
                 if body.get("accountId").is_some() {
                     return Err(host::fault("请仅提交一个账户列表"));
@@ -309,14 +391,14 @@ async fn handle(
                             .to_owned(),
                     ],
                 };
-                let moved = m.move_accounts(h, &ids, to_degraded, &targets).await?;
+                let moved = m.move_accounts(h, &ids, destination, &targets).await?;
                 return Ok(json!({"movedIds":moved}));
             }
             let id = body["accountId"].as_str().unwrap_or("");
             if id.is_empty() || id.len() > 128 {
                 return Err(host::fault("账户ID无效"));
             }
-            let moved = m.move_account_group(h, id, to_degraded).await?;
+            let moved = m.move_account_group(h, id, destination).await?;
             Ok(json!({"moved":moved}))
         }
         ("POST", "api/banks/check") => {
@@ -341,7 +423,7 @@ async fn handle(
 /// All model calls stay inside the owning RPC. New submissions are durable
 /// before the UI requests dispatch. Overlapping callers share one queue.
 async fn run_queue(
-    manager: &Mutex<manager::Manager>,
+    manager: &Runtime,
     host: &HostClient,
     instance_id: &str,
     maintenance: bool,
@@ -353,18 +435,21 @@ async fn run_queue(
     let window = remaining()?;
     let mut first = true;
     loop {
-        let mut m = if maintenance {
+        let (owner, mut m) = if maintenance {
             // Queue behind brief management calls instead of silently losing
             // an entire maintenance interval. A fault asks CPR to retry.
             let wait = remaining()?.saturating_sub(Duration::from_secs(6));
-            tokio::time::timeout(wait, manager.lock())
-                .await
-                .map_err(|_| host::fault("队列仍在处理其他请求，请稍后重试"))?
+            tokio::time::timeout(wait, async {
+                let owner = manager.queue.lock().await;
+                (owner, manager.state.lock().await)
+            })
+            .await
+            .map_err(|_| host::fault("队列仍在处理其他请求，请稍后重试"))?
         } else {
-            let Ok(m) = manager.try_lock() else {
+            let Ok(owner) = manager.queue.try_lock() else {
                 return Ok(());
             };
-            m
+            (owner, manager.state.lock().await)
         };
         let budget = remaining()?;
         if budget < Duration::from_secs(6) {
@@ -375,21 +460,13 @@ async fn run_queue(
             armed: true,
         };
         m.instance_id = instance_id.to_owned();
-        let result = m.tick(host, budget, window, maintenance && first).await;
-        first = false;
-        guard.armed = false;
-        let delay = match result {
-            Ok(Some(delay)) => delay,
-            Ok(None) => return Ok(()),
-            Err(err) => {
-                m.loaded = false;
-                return Err(err);
-            }
-        };
-        // Cancellation, new submissions and other management operations
-        // must be able to take the lock throughout a retry countdown.
         let progress = m.progress.clone();
-        drop(m);
+        let result = manager::Manager::tick(m, host, budget, window, maintenance && first).await;
+        // An error or cancellation must recover from durable state on the next call.
+        guard.armed = result.is_err();
+        let Some(delay) = result? else { return Ok(()) };
+        first = false;
+        drop(owner);
         if delay.is_zero() {
             tokio::task::yield_now().await;
         } else {
@@ -420,8 +497,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ]))?;
     let progress = Arc::new(progress::Progress::new());
     let manager = manager::Manager::new(progress.clone());
+    let passive = manager.passive.clone();
+    let completion = passive.clone();
     let management_reload = manager.reload_flag();
-    let manager = Arc::new(Mutex::new(manager));
+    let manager = Arc::new(Runtime {
+        queue: Mutex::new(()),
+        state: Mutex::new(manager),
+    });
     let background = manager.clone();
     let shutdown = manager.clone();
     let plugin = PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
@@ -432,30 +514,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             async move {
                 let method = call.request.method.clone();
                 let request_query = call.request.query.clone();
-                let query = |key: &str| {
-                    url::form_urlencoded::parse(call.request.query.as_bytes())
-                        .find(|(k, _)| k == key)
-                        .map(|(_, v)| v.into_owned())
-                        .unwrap_or_default()
+                let cached = if call.request.method == "GET" {
+                    match call.request.path.as_str() {
+                        "api/progress" => progress
+                            .read(Some(query(&call.request, "since").as_str()), true)
+                            .map(|mut value| {
+                                // Computed on every poll, even if only time changed.
+                                value["dispatchReady"] =
+                                    json!(manager.queue.try_lock().is_ok_and(|_owner| {
+                                        manager.state.try_lock().is_ok_and(|m| m.has_due_jobs())
+                                    }));
+                                value
+                            }),
+                        "api/jobs" => progress.read(None, false),
+                        "api/report" => progress.report(&query(&call.request, "id")),
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
-                let cached =
-                    if call.request.method == "GET" {
-                        match call.request.path.as_str() {
-                            "api/progress" => progress
-                                .read(Some(query("since").as_str()), true)
-                                .map(|mut value| {
-                                    // Computed on every poll, even if only time changed.
-                                    value["dispatchReady"] =
-                                        json!(manager.try_lock().is_ok_and(|m| m.has_due_jobs()));
-                                    value
-                                }),
-                            "api/jobs" => progress.read(None, false),
-                            "api/report" => progress.report(&query("id")),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
                 let result = if let Some(value) = cached {
                     Ok(value)
                 } else if method == "POST" && call.request.path == "api/dispatch" {
@@ -469,7 +546,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Ok(source)
                         }) {
                             Ok(source) => {
-                                if let Ok(mut m) = manager.try_lock() {
+                                if let Ok(_owner) = manager.queue.try_lock()
+                                    && let Ok(mut m) = manager.state.try_lock()
+                                {
                                     let mut guard = ReloadOnCancel {
                                         flag: reload_signal.clone(),
                                         armed: true,
@@ -492,20 +571,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Err(_) => Err(host::fault("请求JSON格式无效")),
                     }
                 } else {
-                    let mut m = manager.lock().await;
-                    let mut guard = ReloadOnCancel {
-                        flag: reload_signal.clone(),
-                        armed: true,
+                    let busy_on_arrival = if matches!(
+                        call.request.path.as_str(),
+                        "api/submit" | "api/schedules/run"
+                    ) {
+                        progress.busy_accounts()
+                    } else {
+                        Default::default()
                     };
-                    let result = handle(&mut m, call).await;
-                    guard.armed = false;
-                    if result.is_err() {
-                        m.loaded = false;
-                    }
-                    result
+                    handle(&manager, call, &busy_on_arrival).await
                 };
                 management::reply(result, &method, &request_query)
             }
+        })?
+        .middleware(move |call: gateway_plugin_sdk::client::RequestCall| {
+            passive.clone().inspect(call)
+        })?
+        // Keep existing CPR scheduler bindings valid on upgrade. Passive
+        // observations can only enqueue tests, never exclude candidates.
+        .on(methods::SCHEDULE_ACCOUNT, |_| async {
+            Ok(TypedReply::new(
+                gateway_plugin_sdk::call::policy::AccountScheduleDecision::Delegate,
+            ))
+        })?
+        .on(methods::OBSERVE, move |call| {
+            use gateway_plugin_sdk::call::observation::Event;
+            // Older CPR instances may still deliver standalone WebSocket frames.
+            if let Event::RequestCompleted(event) = call.request {
+                completion.complete(&event);
+            }
+            async { Ok(TypedReply::new(Empty {})) }
         })?
         .on(methods::RECONCILE, move |call| {
             let manager = background.clone();
@@ -517,6 +612,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let result = session.run(plugin).await;
     shutdown
+        .state
         .lock()
         .await
         .engine

@@ -1,12 +1,14 @@
+mod origins;
 mod schedules;
 use crate::progress::Progress;
 use crate::{
     banks::{self, Bank, Update},
     domain::*,
     engine::Engine,
-    host::{self, ExecutionError, ExecutionResult, fault, now},
+    host::{self, ExecutionError, ExecutionResult, TriggerOrigin, fault, now},
 };
 use gateway_plugin_sdk::{PluginFault, client::HostClient};
+use origins::Origins;
 use schedules::ScheduleState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,7 +20,22 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::task::JoinSet;
+use tokio::{sync::MutexGuard, task::JoinSet};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    Normal,
+    Degraded,
+    Original,
+    Pending,
+}
+
+enum Trigger<'a> {
+    Manual(&'a BTreeSet<String>),
+    Schedule(&'a Plan),
+    Passive,
+    Log,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,12 +114,16 @@ impl Default for Control {
 }
 pub struct Manager {
     pub control: Control,
+    pub passive: Arc<crate::passive::Monitor>,
     version: Option<u64>,
     pub jobs: Vec<(Job, Option<u64>)>,
     pub loaded: bool,
     // Invalidated on job writes/reload. Length and retention also affect pruning.
     pruned: Option<(usize, usize)>,
     reload_required: Arc<AtomicBool>,
+    // A cancelled RPC drops the last owner along with its JoinSet. A settings
+    // reload during a live wave must not mark its pending probes interrupted.
+    live_wave: std::sync::Weak<()>,
     pub engine: Engine,
     pub progress: Arc<Progress>,
     deadline: Option<tokio::time::Instant>,
@@ -115,11 +136,13 @@ impl Manager {
     pub fn new(progress: Arc<Progress>) -> Self {
         Self {
             control: Control::default(),
+            passive: Arc::default(),
             version: None,
             jobs: vec![],
             loaded: false,
             pruned: None,
             reload_required: Arc::new(AtomicBool::new(false)),
+            live_wave: Default::default(),
             engine: Engine::new(),
             progress,
             deadline: None,
@@ -148,6 +171,8 @@ impl Manager {
                 return Err(error);
             }
         }
+        self.passive
+            .configure(self.control.config.passive_settings());
         self.publish(changed_job);
         Ok(())
     }
@@ -197,30 +222,39 @@ impl Manager {
         // The RPC layer raises this flag so the next call re-reads persisted
         // state instead of trusting in-memory mutations that never reached the
         // host.
-        if self.loaded && !self.reload_required.swap(false, Ordering::SeqCst) {
+        if !self.reload_required.swap(false, Ordering::SeqCst) && self.loaded {
             return Ok(());
         }
         self.loaded = false;
         self.pruned = None;
         self.jobs.clear();
+        self.passive.load(host).await?;
         if let Some(mut r) = host::state_get(host, "control", "main").await? {
             if let Some(config) = r.value.get_mut("config") {
                 Config::strip_legacy_mode(config);
             }
+            let had_settings = r.value["config"].get("passive").is_some();
             self.control =
                 serde_json::from_value(r.value).map_err(|_| fault("插件状态格式错误"))?;
+            self.control.config.migrate_passive(had_settings);
             self.version = Some(r.version);
         } else {
             self.control = Control::default();
             self.version = None;
         }
+        self.passive
+            .configure(self.control.config.passive_settings());
         // retentionDays 已废弃（1.15 起按账户保留最近 N 条），仅归一化旧字段。
         self.control.config.retention_days = HISTORY_RETENTION_DAYS;
         for id in self.control.job_ids.clone() {
             if let Some(r) = host::state_get(host, "jobs", &id).await? {
                 let mut job =
                     Job::from_stored(r.value, now()).map_err(|_| fault("历史任务格式错误"))?;
-                if job.active() && job.pending_probe && job.pending_outcome.is_none() {
+                if job.active()
+                    && job.pending_probe
+                    && job.pending_outcome.is_none()
+                    && self.live_wave.upgrade().is_none()
+                {
                     job.finish(
                         "interrupted",
                         "inconclusive",
@@ -409,7 +443,7 @@ impl Manager {
             let failure = j.attempts.last().and_then(|a| a.diagnostics.as_ref())
                 .and_then(|d| d.failure.as_ref()).filter(|_| j.status == "failed" || j.waiting_for_retry());
             let score = j.rounds.last().and_then(|r|r.score.as_ref());
-            json!({"id":j.id,"detectionMethod":j.config.detection_method,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"plan":j.plan.as_ref().map(|p|json!({"id":p.id,"name":p.name})),"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
+            json!({"id":j.id,"detectionMethod":j.config.methods()[0],"detectionMethods":j.config.methods(),"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"plan":j.plan.as_ref().map(|p|json!({"id":p.id,"name":p.name})),"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
         }).collect()
     }
     /// Decodes the job's bank into the in-process scoring cache (once per bank).
@@ -426,87 +460,98 @@ impl Manager {
         self.engine.load(&bank.hash, &bytes)
     }
     pub async fn set_config(
-        &mut self,
+        mut state: MutexGuard<'_, Self>,
         host: &HostClient,
         mut config: Config,
         revision: u64,
-    ) -> Result<(), PluginFault> {
-        if revision != self.control.config_revision {
+    ) -> Result<Value, PluginFault> {
+        if revision != state.control.config_revision {
             return Err(fault("配置已由其他页面更新，请刷新后重试"));
         }
         config.retention_days = HISTORY_RETENTION_DAYS;
+        // Even when explicitly sent as null, persist the current config format.
+        config.passive.get_or_insert_default();
         config.migrate_schedule();
         config.normalize_normal_groups();
+        let bank = state.active_bank();
         config
-            .validate(
-                &self
-                    .active_bank()
-                    .models
-                    .iter()
-                    .map(|m| m.id.clone())
-                    .collect::<Vec<_>>(),
-            )
+            .validate(&bank.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
             .map_err(fault)?;
-        let detections =
-            std::iter::once(&config.detection).chain(config.schedules.iter().map(|p| &p.detection));
-        let keys = if detections.clone().any(|d| !d.key_id.is_empty()) {
-            host::keys(host).await?
-        } else {
-            vec![]
-        };
-        let groups = if !config.trigger_pending_group_id.is_empty()
-            || detections
-                .clone()
-                .any(|d| !d.target_group_id.is_empty() || !d.normal_groups().is_empty())
+        // Directory I/O must not delay the queue owner persisting a probe.
+        let manager = MutexGuard::mutex(&state);
+        drop(state);
+        if !config.key_id.is_empty()
+            && !host::keys(host)
+                .await?
+                .iter()
+                .any(|k| k.id == config.key_id)
         {
-            host::groups(host).await?
-        } else {
-            vec![]
-        };
-        let check = |cfg: &Config, global: bool| -> Result<(), PluginFault> {
-            if !cfg.key_id.is_empty() && !keys.iter().any(|k| k.id == cfg.key_id) {
-                return Err(fault("所选Key不存在或已停用"));
-            }
-            Self::check_groups(cfg, global, &groups)
-        };
-        check(&config, true)?;
-        for plan in &config.schedules {
-            check(&plan.config(), false)
-                .map_err(|e| fault(format!("{}：{}", plan.name, e.message)))?;
+            return Err(fault("所选Key不存在或已停用"));
         }
-        self.reconcile_schedules(&config);
+        Self::validate_target_group(host, &config, true).await?;
+        state = manager.lock().await;
+        state.load(host).await?;
+        if revision != state.control.config_revision {
+            return Err(fault("配置已由其他页面更新，请刷新后重试"));
+        }
+        // Switching banks can change the accepted model IDs without a config edit.
+        if bank.hash != state.control.active_bank {
+            return Err(fault("指纹库已切换，请刷新后重试"));
+        }
+        // A stale revision or validation error is read-only. Once mutation
+        // starts, any error (including pruning) requires a durable reload.
+        state.loaded = false;
+        state.reconcile_schedules(&config);
         // Re-enabling starts from a fresh short window instead of replaying
         // errors logged while the trigger was off; disabling clears stale errors.
         match (
-            self.control.config.trigger_error_codes.is_empty(),
+            state.control.config.trigger_error_codes.is_empty(),
             config.trigger_error_codes.is_empty(),
         ) {
-            (true, false) => self.control.error_trigger.since = None,
-            (false, true) => self.control.error_trigger.error = None,
+            (true, false) => state.control.error_trigger.since = None,
+            (false, true) => state.control.error_trigger.error = None,
             _ => {}
         }
-        self.control.config = config;
-        self.refresh_schedule_summary();
-        if serde_json::to_vec(&self.control).unwrap().len() > host::STATE_LIMIT {
+        if state.control.config.trigger_paused && !config.trigger_paused {
+            state.control.error_trigger.since = Some(now() + TRIGGER_OVERLAP_MS);
+        }
+        state.control.config = config;
+        state.refresh_schedule_summary();
+        if serde_json::to_vec(&state.control).unwrap().len() > host::STATE_LIMIT {
             return Err(fault(
                 "配置与运行状态合计超过宿主单条存储预算，请减少固定账户或计划数量",
             ));
         }
-        self.control.config_revision += 1;
-        self.save(host).await?;
-        // 调小保留条数后立即生效。
-        self.prune(host).await
+        state.control.config_revision += 1;
+        state.save(host).await?;
+        // Deleting history requires multiple host calls per record. A live
+        // probe needs this lock to persist its reply before the RPC expires.
+        // The next submission or maintenance pass also enforces retention.
+        if state.live_wave.upgrade().is_none() {
+            state.prune(host).await?;
+        }
+        state.loaded = true;
+        let reply = json!({"revision":state.control.config_revision,"config":state.control.config});
+        let monitor = state.passive.clone();
+        drop(state);
+        monitor.refresh_scope(host).await;
+        Ok(reply)
+    }
+    fn account_busy(&self, id: &str) -> bool {
+        self.jobs
+            .iter()
+            .any(|(j, _)| j.account_id == id && (j.active() || j.actions_pending()))
     }
     pub async fn submit(
         &mut self,
         host: &HostClient,
         ids: Vec<String>,
         request: &str,
-        source: &str,
+        busy_on_arrival: &BTreeSet<String>,
         allow_disabled: bool,
     ) -> Result<Vec<String>, PluginFault> {
         let rows = host::accounts(host).await?;
-        self.submit_from(host, ids, request, source, None, &rows, allow_disabled)
+        self.submit_from(host, ids, request, Trigger::Manual(busy_on_arrival), &rows, allow_disabled)
             .await
     }
     #[allow(clippy::too_many_arguments)]
@@ -515,11 +560,16 @@ impl Manager {
         host: &HostClient,
         ids: Vec<String>,
         request: &str,
-        source: &str,
-        plan: Option<&Plan>,
+        trigger: Trigger<'_>,
         rows: &[Account],
         allow_disabled: bool,
     ) -> Result<Vec<String>, PluginFault> {
+        let (source, plan) = match trigger {
+            Trigger::Manual(_) => ("manual", None),
+            Trigger::Schedule(p) => ("schedule", Some(p)),
+            Trigger::Passive => ("passive", None),
+            Trigger::Log => ("error_code", None),
+        };
         if request.is_empty() || request.len() > 128 || ids.is_empty() || ids.len() > 500 {
             return Err(fault("提交ID无效，或账户数量不在1至500之间"));
         }
@@ -527,33 +577,29 @@ impl Manager {
         if ids.iter().any(|id| id.len() > 128 || !unique.insert(id)) {
             return Err(fault("账户ID重复或过长"));
         }
-        let mut cfg = if let Some(plan) = plan {
-            Config {
-                detection: plan.detection.clone(),
-                ..Config::default()
-            }
-        } else {
-            let global = &self.control.config;
-            Config {
-                detection: global.detection.clone(),
-                trigger_pending_group_id: if source == "error_code" {
-                    global.trigger_pending_group_id.clone()
-                } else {
-                    String::new()
-                },
-                trigger_auto_restore: source == "error_code" && global.trigger_auto_restore,
-                retention_per_account: global.retention_per_account,
-                ..Config::default()
-            }
+        // All four sources share the same detection and group policy.
+        let global = &self.control.config;
+        let mut cfg = Config {
+            detection: global.detection.clone(),
+            retention_per_account: global.retention_per_account,
+            passive: None,
+            ..Config::default()
         };
-        // A job that cannot move accounts back has no use for the group list, and
-        // leaving it out keeps the record readable by older versions.
-        if !cfg.trigger_auto_restore && !plan.is_some_and(|p| p.auto_restore) {
+        // Auto-isolation also needs to recognize legacy accounts in the test group.
+        if !cfg.move_before_detection && !cfg.auto_move_group {
+            cfg.pending_group_id.clear();
+        }
+        // Older readers reject the multi-group field. Only restoration jobs
+        // need to persist it in their snapshot.
+        cfg.restore_original &= cfg.auto_restore;
+        if cfg.restore_original {
+            cfg.normal_group_id.clear();
+        }
+        if !cfg.auto_restore || cfg.restore_original {
             cfg.normal_group_ids.clear();
         }
-        // Only the job snapshot uses Astra. Keep the saved fingerprint model intact.
-        if cfg.detection_method == DetectionMethod::Audio {
-            cfg.request_model = "gpt-6.3-astra".into();
+        if !cfg.uses_fingerprint() {
+            cfg.request_model = ASTRA_MODEL.into();
         }
         cfg.validate(
             &self
@@ -592,22 +638,17 @@ impl Manager {
                 selected.push((existing, None));
                 continue;
             }
+            if self.account_busy(id)
+                || matches!(trigger, Trigger::Manual(busy) if busy.contains(id))
+            {
+                continue;
+            }
             let a = rows
                 .iter()
                 .find(|a| a.id == *id)
                 .ok_or_else(|| fault(format!("账户已不存在：{id}")))?;
             if !a.supported || (!a.enabled && !allow_disabled) {
                 return Err(fault(format!("账户未启用或不支持检测：{}", a.name)));
-            }
-            if self
-                .jobs
-                .iter()
-                .any(|(j, _)| j.account_id == *id && j.source == source && j.active())
-            {
-                if source == "schedule" {
-                    continue;
-                }
-                return Err(fault(format!("账户已有手动检测任务：{}", a.name)));
             }
             selected.push((existing, Some(a.clone())));
         }
@@ -628,13 +669,14 @@ impl Manager {
             };
             let job = Job {
                 id: id.clone(),
+                active_top_p: cfg.uses_top_p(),
                 account_id: a.id,
                 account_name: a.email.filter(|s| !s.trim().is_empty()).unwrap_or(a.name),
                 source: source.into(),
                 plan: plan.map(|p| PlanSnapshot {
                     id: p.id.clone(),
                     name: p.name.clone(),
-                    auto_restore: p.auto_restore,
+                    legacy_auto_restore: false,
                     original_groups: a.groups.iter().map(|g| g.id.clone()).collect(),
                 }),
                 status: "queued".into(),
@@ -649,6 +691,7 @@ impl Manager {
                 engine_commit: banks::engine_commit(),
                 identity: None,
                 rounds: vec![],
+                method_results: vec![],
                 samples: vec![],
                 challenges: vec![],
                 attempts: vec![],
@@ -665,6 +708,7 @@ impl Manager {
                 reauth_notify_error: None,
                 allow_disabled,
                 trigger_group_verified: false,
+                original_group_ids: None,
                 trigger: None,
             };
             // A deterministic key makes replay after an interrupted submission idempotent.
@@ -911,9 +955,22 @@ impl Manager {
         let legacy = banks::legacy();
         let mut compatible = self.control.config.clone();
         compatible.schedules.clear();
+        compatible.review_schedule_actions = false;
+        compatible.review_test_group = false;
+        compatible.move_before_detection = false;
+        compatible.auto_restore = false;
+        compatible.restore_original = false;
+        compatible.pending_group_id.clear();
         compatible.schedule = Schedule::default();
         compatible.skip_detect_confirm = false;
+        compatible.manual_restore_original = false;
+        if compatible.trigger_paused {
+            compatible.trigger_error_codes.clear();
+        }
+        compatible.trigger_paused = false;
+        compatible.passive = None;
         compatible.keep_first_normal_group();
+        compatible.keep_legacy_method();
         compatible
             .validate(
                 &legacy
@@ -925,8 +982,30 @@ impl Manager {
             .map_err(fault)?;
         // History records carry their own configuration snapshots.
         for i in 0..self.jobs.len() {
-            if !self.jobs[i].0.config.normal_group_ids.is_empty() {
-                self.jobs[i].0.config.keep_first_normal_group();
+            let job = &mut self.jobs[i].0;
+            let mut changed = job.config.keep_legacy_method();
+            changed |= job.config.move_before_detection || !job.config.pending_group_id.is_empty();
+            job.config.move_before_detection = false;
+            job.config.auto_restore = false;
+            changed |= std::mem::take(&mut job.config.restore_original);
+            changed |= job.original_group_ids.take().is_some();
+            job.config.pending_group_id.clear();
+            job.active_top_p = false;
+            changed |= job.config.passive.take().is_some();
+            // Older audio enums cannot deserialize the NONE signal.
+            for audio in job.rounds.iter_mut().map(|r| &mut r.audio).chain(
+                job.attempts
+                    .iter_mut()
+                    .filter_map(|a| a.diagnostics.as_mut())
+                    .map(|d| &mut d.audio),
+            ) {
+                if *audio == Some(AudioSignal::NotDetected) {
+                    *audio = None;
+                    changed = true;
+                }
+            }
+            if changed || !job.config.normal_group_ids.is_empty() {
+                job.config.keep_first_normal_group();
                 self.save_job(host, i).await?;
             }
         }
@@ -996,27 +1075,23 @@ impl Manager {
     async fn validate_target_group(
         host: &HostClient,
         config: &Config,
-        include_trigger: bool,
+        include_pending: bool,
     ) -> Result<(), PluginFault> {
-        let check_pending = include_trigger && !config.trigger_pending_group_id.is_empty();
+        let check_pending = include_pending && config.move_before_detection;
         if !check_pending && config.target_group_id.is_empty() && config.normal_groups().is_empty()
         {
             return Ok(());
         }
         let groups = host::groups(host).await?;
-        Self::check_groups(config, include_trigger, &groups)
+        Self::check_groups(config, include_pending, &groups)
     }
     fn check_groups(
         config: &Config,
-        include_trigger: bool,
+        include_pending: bool,
         groups: &[Group],
     ) -> Result<(), PluginFault> {
-        let check_pending = include_trigger && !config.trigger_pending_group_id.is_empty();
-        if check_pending
-            && !groups
-                .iter()
-                .any(|g| g.id == config.trigger_pending_group_id)
-        {
+        let check_pending = include_pending && config.move_before_detection;
+        if check_pending && !groups.iter().any(|g| g.id == config.pending_group_id) {
             return Err(fault("待测试分组不存在，请重新选择"));
         }
         if !config.target_group_id.is_empty()
@@ -1029,37 +1104,59 @@ impl Manager {
         }
         Ok(())
     }
-    /// The saved destination of a manual move. Only 移回正常 can list several.
-    fn manual_groups(&self, to_degraded: bool) -> Result<(&[String], &'static str), PluginFault> {
-        let config = &self.control.config;
-        let (groups, label) = if !to_degraded {
-            (config.normal_groups(), "正常分组")
-        } else if config.target_group_id.is_empty() {
-            (Default::default(), "降智目标分组")
-        } else {
-            (
-                std::slice::from_ref(&config.target_group_id),
-                "降智目标分组",
-            )
-        };
-        if groups.is_empty() {
-            return Err(fault(format!("请先在参数配置中选择{label}")));
-        }
-        Ok((groups, label))
+    pub async fn account_page(
+        host: &HostClient,
+        rows: &[Account],
+    ) -> Result<Vec<Value>, PluginFault> {
+        let origins = Origins::load(host, rows.iter().map(|a| a.id.as_str())).await?;
+        Ok(rows
+            .iter()
+            .map(|a| {
+                let mut row = json!(a);
+                if a.supported
+                    && let [g] = a.groups.as_slice()
+                    && let Some(original) = origins.get(&a.id, std::slice::from_ref(&g.id))
+                    && original != [g.id.as_str()]
+                {
+                    row["originalGroupIds"] = json!(original);
+                }
+                row
+            })
+            .collect())
     }
 
-    /// Keep one CPR transaction per batch. Never accept a client-supplied
-    /// destination if another administrator has changed the saved group.
+    fn manual_groups(&self, destination: Destination) -> Result<&[String], PluginFault> {
+        let config = &self.control.config;
+        match destination {
+            Destination::Normal if config.manual_restore_original => {
+                Err(fault("手动移回目标已改为原分组，请刷新页面后重新确认"))
+            }
+            Destination::Normal if !config.normal_groups().is_empty() => Ok(config.normal_groups()),
+            Destination::Normal => Err(fault("请先在参数配置中选择正常分组")),
+            Destination::Degraded if !config.target_group_id.is_empty() => {
+                Ok(std::slice::from_ref(&config.target_group_id))
+            }
+            Destination::Degraded => Err(fault("请先在参数配置中选择降智目标分组")),
+            _ => Err(fault("请确认账户原分组后再移回")),
+        }
+    }
+
+    /// Each batch has one destination. For original groups, verify every
+    /// account against its own saved memberships before sending the batch.
     pub async fn move_accounts(
         &self,
         host: &HostClient,
         ids: &[String],
-        to_degraded: bool,
+        destination: Destination,
         expected_groups: &[String],
     ) -> Result<Vec<String>, PluginFault> {
-        let (groups, label) = self.manual_groups(to_degraded)?;
+        let groups = if destination == Destination::Original {
+            expected_groups
+        } else {
+            self.manual_groups(destination)?
+        };
         let target = group_set(groups);
-        if target != group_set(expected_groups) {
+        if target != group_set(expected_groups) || target.len() != expected_groups.len() {
             return Err(fault("目标分组已改变，请刷新页面后重新确认"));
         }
         let selected: BTreeSet<_> = ids.iter().map(String::as_str).collect();
@@ -1082,67 +1179,101 @@ impl Manager {
                 selected.contains(a.id.as_str())
                     && a.supported
                     && !processing.contains(a.id.as_str())
-                    && a.groups
-                        .iter()
-                        .map(|g| g.id.as_str())
-                        .collect::<BTreeSet<_>>()
-                        != target
+                    && (destination == Destination::Original
+                        || a.groups
+                            .iter()
+                            .map(|g| g.id.as_str())
+                            .collect::<BTreeSet<_>>()
+                            != target)
             })
-            .map(|a| a.id)
+            .map(|a| (a.id, a.groups.into_iter().map(|g| g.id).collect()))
             .collect();
         if eligible.is_empty() {
-            return Ok(eligible);
+            return Ok(vec![]);
         }
-        Self::write_groups(host, &eligible, groups, label).await?;
-        Ok(eligible)
+        Self::write_groups(
+            host,
+            &self.control.config,
+            eligible,
+            groups,
+            destination,
+            true,
+        )
+        .await
     }
 
-    /// Replaces account group memberships without changing scheduling.
     pub async fn move_account_group(
         &self,
         host: &HostClient,
         account_id: &str,
-        to_degraded: bool,
+        destination: Destination,
     ) -> Result<bool, PluginFault> {
-        let (groups, label) = self.manual_groups(to_degraded)?;
-        if self
-            .jobs
-            .iter()
-            .any(|(j, _)| j.account_id == account_id && (j.active() || j.actions_pending()))
-        {
+        let groups = self.manual_groups(destination)?;
+        if self.account_busy(account_id) {
             return Err(fault("该账户正在检测或处理中，请稍后再移组"));
         }
         let a = host::runtime(host, account_id).await?;
         if a.account_id != account_id || a.provider_id != "openai" {
             return Err(fault("账户不存在或提供方不受支持"));
         }
-        Self::replace_groups(host, account_id, groups, label).await
-    }
-    async fn replace_groups(
-        host: &HostClient,
-        account_id: &str,
-        groups: &[String],
-        label: &str,
-    ) -> Result<bool, PluginFault> {
-        let target = group_set(groups);
-        if group_set(&host::account_groups(host, account_id).await?) == target {
+        let current = host::account_groups(host, account_id).await?;
+        if group_set(&current) == group_set(groups) {
             return Ok(false);
         }
-        Self::write_groups(host, &[account_id.to_owned()], groups, label).await?;
-        if group_set(&host::account_groups(host, account_id).await?) != target {
-            return Err(fault(format!("移入{label}后校验未通过")));
-        }
+        Self::write_groups(
+            host,
+            &self.control.config,
+            vec![(account_id.to_owned(), current)],
+            groups,
+            destination,
+            false,
+        )
+        .await?;
         Ok(true)
     }
+
     async fn write_groups(
         host: &HostClient,
-        ids: &[String],
+        config: &DetectionConfig,
+        rows: Vec<(String, Vec<String>)>,
         groups: &[String],
-        label: &str,
-    ) -> Result<(), PluginFault> {
+        destination: Destination,
+        batch: bool,
+    ) -> Result<Vec<String>, PluginFault> {
+        let label = match destination {
+            Destination::Original => "原分组",
+            Destination::Normal => "正常分组",
+            Destination::Degraded => "降智目标分组",
+            Destination::Pending => "待测试分组",
+        };
         if !all_exist(groups, &host::groups(host).await?) {
-            return Err(fault(format!("{label}不存在，请重新选择")));
+            return Err(fault(format!("{label}不存在，已停止移组，请核对分组")));
         }
+        let returning = matches!(destination, Destination::Normal | Destination::Original);
+        let mut origins = Origins::load(host, rows.iter().map(|(id, _)| id.as_str())).await?;
+        let target = group_set(groups);
+        let mut ids = Vec::with_capacity(rows.len());
+        for (id, current) in rows {
+            if destination == Destination::Original {
+                let saved = origins
+                    .get(&id, &current)
+                    .ok_or_else(|| fault("无历史原分组信息，请刷新并核对账户分组"))?;
+                if group_set(saved) != target {
+                    return Err(fault("原分组已变化，请刷新账户后核对"));
+                }
+                if group_set(&current) == target {
+                    continue;
+                }
+            } else if !returning {
+                origins.capture(&id, current, &groups[0], config);
+            }
+            ids.push(id);
+        }
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        // A lost reply must never leave an isolated account without its snapshot.
+        origins.save(host).await?;
         host::admin(
             host,
             "POST",
@@ -1150,7 +1281,34 @@ impl Manager {
             Some(json!({"accountIds":ids,"groupIds":groups})),
         )
         .await?;
-        Ok(())
+        if !batch && group_set(&host::account_groups(host, &ids[0]).await?) != target {
+            return Err(fault(format!("移入{label}后校验未通过")));
+        }
+        if batch {
+            // A batch may succeed for only some accounts. Keep the previous
+            // location until each move between isolation groups is verified.
+            let verified: BTreeSet<_> = host::accounts(host)
+                .await?
+                .into_iter()
+                .filter(|a| {
+                    a.groups
+                        .iter()
+                        .map(|g| g.id.as_str())
+                        .collect::<BTreeSet<_>>()
+                        == target
+                })
+                .map(|a| a.id)
+                .collect();
+            for id in ids.iter().filter(|id| verified.contains(*id)) {
+                origins.finish(id, returning);
+            }
+        } else {
+            for id in &ids {
+                origins.finish(id, returning);
+            }
+        }
+        origins.save(host).await?;
+        Ok(ids)
     }
     // Disabled accounts remain eligible for moving: both actions can be enabled.
     async fn action_account(host: &HostClient, job: &Job) -> Result<bool, PluginFault> {
@@ -1284,10 +1442,20 @@ impl Manager {
                 }
                 Self::action_account(host, j).await?;
             }
-            let target = if restore {
-                j.config.normal_groups()
+            let (target, destination) = if restore && j.config.restore_original {
+                (
+                    j.original_group_ids
+                        .as_deref()
+                        .ok_or_else(|| fault("无历史原分组信息，请手动核对账户分组"))?,
+                    Destination::Original,
+                )
+            } else if restore {
+                (j.config.normal_groups(), Destination::Normal)
             } else {
-                std::slice::from_ref(&j.config.target_group_id)
+                (
+                    std::slice::from_ref(&j.config.target_group_id),
+                    Destination::Degraded,
+                )
             };
             let wanted = group_set(target);
             // Re-detection of an account that already sits in the target group
@@ -1297,35 +1465,29 @@ impl Manager {
             if group_set(&current) == wanted {
                 return Ok(());
             }
-            if let Some(plan) = &j.plan
+            if j.trigger_group_verified {
+                if current != [j.config.pending_group_id.as_str()] {
+                    return Err(fault("账户分组已变化，已停止自动移组"));
+                }
+            } else if let Some(plan) = &j.plan
                 && current.iter().collect::<BTreeSet<_>>()
                     != plan.original_groups.iter().collect::<BTreeSet<_>>()
             {
                 return Err(fault("账户分组已变化，已停止计划自动移组"));
             }
-            if restore {
-                if j.plan.is_none() && current != [j.config.trigger_pending_group_id.as_str()] {
-                    return Err(fault("账户分组已变化，已停止自动移回"));
-                }
-                if !all_exist(target, &host::groups(host).await?) {
-                    return Err(fault("正常分组不存在，请重新选择"));
-                }
-            } else {
-                Self::validate_target_group(host, &j.config, false).await?;
+            if !restore {
                 Self::action_account(host, j).await?;
             }
-            // Replace memberships without changing enabled or other account settings.
-            host::admin(
+            Self::write_groups(
                 host,
-                "POST",
-                "/api/admin/accounts/batch-update",
-                Some(json!({"accountIds":[j.account_id],"groupIds":target})),
+                &j.config,
+                vec![(j.account_id.clone(), current)],
+                target,
+                destination,
+                false,
             )
             .await?;
             Self::action_account(host, j).await?;
-            if group_set(&host::account_groups(host, &j.account_id).await?) != wanted {
-                return Err(fault("账户移组后校验未通过"));
-            }
             Ok(())
         };
         let result = match deadline {
@@ -1353,11 +1515,7 @@ impl Manager {
         self.jobs[i].0.action_message();
         self.save_job(host, i).await
     }
-    async fn prepare_trigger_group(
-        &mut self,
-        host: &HostClient,
-        i: usize,
-    ) -> Result<(), PluginFault> {
+    async fn prepare_test_group(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
         let deadline = self.deadline.unwrap() - Duration::from_millis(500);
         let action = async {
             let identity = self.check_identity(host, i).await?;
@@ -1368,14 +1526,34 @@ impl Manager {
                 self.save_job(host, i).await?;
             }
             let j = &self.jobs[i].0;
-            Self::replace_groups(
-                host,
-                &j.account_id,
-                std::slice::from_ref(&j.config.trigger_pending_group_id),
-                "待测试分组",
-            )
-            .await?;
-            self.check_identity(host, i).await
+            let current = host::account_groups(host, &j.account_id).await?;
+            let pending = std::slice::from_ref(&j.config.pending_group_id);
+            if current != pending {
+                if let Some(plan) = &j.plan
+                    && group_set(&current) != group_set(&plan.original_groups)
+                {
+                    return Err(fault("账户分组已变化，已停止计划自动移组"));
+                }
+                Self::write_groups(
+                    host,
+                    &j.config,
+                    vec![(j.account_id.clone(), current)],
+                    pending,
+                    Destination::Pending,
+                    false,
+                )
+                .await?;
+            }
+            self.check_identity(host, i).await?;
+            let original = if j.config.auto_restore && j.config.restore_original {
+                Origins::load(host, std::iter::once(j.account_id.as_str()))
+                    .await?
+                    .get(&j.account_id, pending)
+                    .map(<[String]>::to_vec)
+            } else {
+                None
+            };
+            Ok(original)
         };
         match tokio::time::timeout_at(deadline, action).await {
             // A state write or membership change may have committed.
@@ -1390,36 +1568,66 @@ impl Manager {
                 format!("检测前移组失败，已停止检测：{}", e.message),
                 now(),
             ),
-            Ok(Ok(_)) => {
+            Ok(Ok(original)) => {
                 let j = &mut self.jobs[i].0;
+                j.original_group_ids = original;
                 j.trigger_group_verified = true;
                 j.message = "已移入待测试分组，等待检测".into();
             }
         }
         self.save_job(host, i).await
     }
+    // Old versions allowed multiple active jobs per account. On upgrade keep
+    // their snapshots and always finish the oldest one first, even during retries.
+    fn active_jobs(&self) -> impl Iterator<Item = (usize, &Job)> {
+        let mut occupied = BTreeSet::new();
+        self.jobs.iter().enumerate().filter_map(move |(i, (j, _))| {
+            (j.active() && occupied.insert(j.account_id.as_str())).then_some((i, j))
+        })
+    }
     pub fn has_due_jobs(&self) -> bool {
         let at = now();
-        self.jobs.iter().any(|(j, _)| j.active() && j.next_at <= at)
+        self.active_jobs().any(|(_, j)| j.next_at <= at)
     }
 
     /// Run one fair pass. Only the host maintenance entry can create automatic
     /// jobs. A UI dispatch and continuations only advance already saved work.
     pub async fn tick(
-        &mut self,
+        mut state: MutexGuard<'_, Self>,
         host: &HostClient,
         budget: Duration,
         initial_budget: Duration,
         maintenance: bool,
     ) -> Result<Option<Duration>, PluginFault> {
+        state
+            .start_tick(host, budget, initial_budget, maintenance)
+            .await?;
+        let mut visited = BTreeSet::new();
+        let mut deferred = false;
+        while let Some(ready) = state.next_wave(host, &mut visited, deferred).await? {
+            (state, deferred) = Self::probe_ready(state, host, ready, &mut visited).await?;
+        }
+        state
+            .finish_tick(host, maintenance, deferred, visited.is_empty())
+            .await
+    }
+
+    async fn start_tick(
+        &mut self,
+        host: &HostClient,
+        budget: Duration,
+        initial_budget: Duration,
+        maintenance: bool,
+    ) -> Result<(), PluginFault> {
         self.request_window = initial_budget.saturating_sub(Duration::from_secs(1));
         self.deadline =
             Some(tokio::time::Instant::now() + budget.saturating_sub(Duration::from_millis(400)));
         self.load(host).await?;
         self.recover_interrupted(host).await?;
         if maintenance {
+            self.passive.flush(host).await?;
             self.prune(host).await?;
-            self.poll_error_triggers(host).await?;
+            self.poll_triggers(host).await?;
         }
         for i in 0..self.jobs.len() {
             if self.jobs[i].0.active() && self.progress.is_cancelled(&self.jobs[i].0.id) {
@@ -1429,14 +1637,18 @@ impl Manager {
                 self.save_job(host, i).await?;
             }
         }
-        if maintenance
-            && !self.jobs.iter().any(|(j, _)| j.actions_pending())
-            && self.control.next_due.is_some_and(|d| d <= now())
-        {
+        if maintenance && self.control.next_due.is_some_and(|d| d <= now()) {
             self.run_due_plans(host).await?;
         }
-        let mut visited = BTreeSet::new();
-        let mut deferred = false;
+        Ok(())
+    }
+
+    async fn next_wave(
+        &mut self,
+        host: &HostClient,
+        visited: &mut BTreeSet<String>,
+        deferred: bool,
+    ) -> Result<Option<Vec<usize>>, PluginFault> {
         loop {
             // Finish confirmed actions before dispatching another account. A
             // completed action is persisted before the next one starts.
@@ -1489,25 +1701,26 @@ impl Manager {
                 break;
             }
             // Isolate all eligible accounts before spending the callback on probes.
-            if let Some(i) = self.jobs.iter().position(|(j, _)| {
-                j.source == "error_code"
-                    && j.status == "queued"
-                    && !j.config.trigger_pending_group_id.is_empty()
-                    && !j.trigger_group_verified
-            }) {
-                self.prepare_trigger_group(host, i).await?;
+            let isolation = self.active_jobs().find_map(|(i, j)| {
+                (j.status == "queued"
+                    && j.config.move_before_detection
+                    && !j.trigger_group_verified)
+                    .then_some(i)
+            });
+            if let Some(i) = isolation {
+                self.prepare_test_group(host, i).await?;
                 continue;
             }
             if deferred {
                 break;
             }
-            let ready = self.ready_queue(&visited);
+            let ready = self.ready_queue(visited);
             let Some(head) = ready.first().copied() else {
                 break;
             };
             // 先恢复已落盘的回答/样本，不能为了重新采样丢弃可重放的结果。
             if self.jobs[head].0.pending_outcome.is_some() || self.jobs[head].0.round_ready() {
-                visited.insert(head);
+                visited.insert(self.jobs[head].0.id.clone());
                 self.last_job_source = Some(self.jobs[head].0.source.clone());
                 let result = async {
                     if self.jobs[head].0.pending_outcome.is_some() {
@@ -1527,15 +1740,25 @@ impl Manager {
                 }
                 continue;
             }
-            deferred = self.probe_ready(host, ready, &mut visited).await?;
+            return Ok(Some(ready));
         }
+        Ok(None)
+    }
+
+    async fn finish_tick(
+        &mut self,
+        host: &HostClient,
+        maintenance: bool,
+        deferred: bool,
+        idle: bool,
+    ) -> Result<Option<Duration>, PluginFault> {
         // A pass visits each job once, so even zero-delay retries cannot
         // jump ahead of accounts that have not had their first chance.
         if !deferred && let Some(delay) = self.next_dispatch_delay() {
             return Ok(Some(delay));
         }
         if maintenance
-            && visited.is_empty()
+            && idle
             && !self.jobs.iter().any(|(j, _)| j.actions_pending())
             && !self.has_due_jobs()
             && self.remaining() >= Duration::from_secs(6)
@@ -1557,93 +1780,102 @@ impl Manager {
 
     /// Refill slots as peers finish. Keep the original per-pass order and
     /// never start an account action while another probe is still in flight.
-    async fn probe_ready(
-        &mut self,
+    async fn probe_ready<'a>(
+        mut state: MutexGuard<'a, Self>,
         host: &HostClient,
         ready: Vec<usize>,
-        visited: &mut BTreeSet<usize>,
-    ) -> Result<bool, PluginFault> {
-        let limit = self.concurrency().min(ready.len());
-        let reserve = self.effective_reserve(Self::finish_reserve(limit));
-        let mut candidates = ready;
-        let mut inflight = BTreeMap::<String, usize>::new();
+        visited: &mut BTreeSet<String>,
+    ) -> Result<(MutexGuard<'a, Self>, bool), PluginFault> {
+        let limit = state.concurrency().min(ready.len());
+        let reserve = state.effective_reserve(Self::finish_reserve(limit));
+        let manager = MutexGuard::mutex(&state);
+        let live = Arc::new(());
+        state.live_wave = Arc::downgrade(&live);
+        // A reload can rebuild the jobs vector while the lock is released.
+        let candidates: Vec<_> = ready
+            .into_iter()
+            .map(|i| state.jobs[i].0.id.clone())
+            .collect();
+        let mut candidates = candidates.into_iter();
         let mut probes = JoinSet::new();
         let mut deferred = false;
         loop {
-            while probes.len() < limit && !deferred && self.remaining() >= Duration::from_secs(6) {
-                let Some(position) = candidates.iter().position(|&i| {
-                    let j = &self.jobs[i].0;
-                    j.plan.as_ref().is_none_or(|p| {
-                        inflight.get(&p.id).copied().unwrap_or(0)
-                            < j.config.max_concurrency as usize
-                    })
-                }) else {
-                    break;
+            while probes.len() < limit && !deferred && state.remaining() >= Duration::from_secs(6) {
+                let Some(id) = candidates.next() else { break };
+                let Some(i) = state
+                    .jobs
+                    .iter()
+                    .position(|(j, _)| j.id == id && j.active())
+                else {
+                    continue;
                 };
-                let i = candidates.remove(position);
                 // Only the outer loop consumes already persisted results.
-                if self.jobs[i].0.pending_outcome.is_some()
-                    || self.jobs[i].0.round_ready()
-                    || self.jobs.iter().any(|(j, _)| j.actions_pending())
+                if state.jobs[i].0.pending_outcome.is_some()
+                    || state.jobs[i].0.round_ready()
+                    || state.jobs.iter().any(|(j, _)| j.actions_pending())
                 {
                     break;
                 }
-                visited.insert(i);
-                self.last_job_source = Some(self.jobs[i].0.source.clone());
-                match self.begin_probe(host, i, reserve).await {
+                visited.insert(id);
+                state.last_job_source = Some(state.jobs[i].0.source.clone());
+                match state.begin_probe(host, i, reserve).await {
                     Ok(Some(task)) => {
-                        if let Some(p) = &self.jobs[i].0.plan {
-                            *inflight.entry(p.id.clone()).or_default() += 1;
-                        }
                         probes.spawn(task.run());
                     }
-                    Ok(None) => deferred = self.jobs[i].0.active(),
+                    Ok(None) => deferred = state.jobs[i].0.active(),
                     Err(e) => {
-                        if !self.loaded {
+                        if !state.loaded {
                             return Err(e);
                         }
-                        self.jobs[i]
+                        state.jobs[i]
                             .0
                             .finish("failed", "inconclusive", e.message, now());
-                        self.save_job(host, i).await?;
+                        state.save_job(host, i).await?;
                     }
                 }
             }
             let mut received = vec![];
-            let mut next = probes.join_next().await;
-            while let Some(completed) = next {
-                let (id, outcome) = completed.map_err(|_| fault("探针任务异常退出"))?;
-                let index = self
-                    .jobs
-                    .iter()
-                    .position(|(j, _)| j.id == id)
-                    .ok_or_else(|| fault("探针任务返回了未知任务"))?;
-                if let Some(p) = &self.jobs[index].0.plan {
-                    *inflight.get_mut(&p.id).unwrap() -= 1;
-                }
-                self.record_probe(host, index, outcome).await?;
-                received.push(index);
-                // Persist all available receipts before doing any scoring.
-                // Near the deadline reserve the remaining time for the whole batch.
-                next = if self.remaining() < Duration::from_secs(6) {
-                    probes.join_next().await
+            while !probes.is_empty() {
+                let completed = if received.is_empty() || state.remaining() < Duration::from_secs(6)
+                {
+                    // Only the queue owner advances probes. Management can use
+                    // the shared state during the entire network wait.
+                    drop(state);
+                    let next = probes.join_next().await;
+                    state = manager.lock().await;
+                    state.load(host).await?;
+                    next
                 } else {
                     probes.try_join_next()
                 };
+                let Some(completed) = completed else { break };
+                let (id, outcome) = completed.map_err(|_| fault("探针任务异常退出"))?;
+                let index = state
+                    .jobs
+                    .iter()
+                    .position(|(j, _)| j.id == id && j.pending_probe && j.active())
+                    .ok_or_else(|| fault("探针任务返回了未知任务"))?;
+                state.record_probe(host, index, outcome).await?;
+                received.push(id);
             }
             let mut sampled = vec![];
-            for index in received {
-                match self.validate_probe(host, index).await {
+            for id in received {
+                let index = state
+                    .jobs
+                    .iter()
+                    .position(|(j, _)| j.id == id)
+                    .ok_or_else(|| fault("已保存的探针任务不存在"))?;
+                match state.validate_probe(host, index).await {
                     Ok(true) => sampled.push(index),
                     Ok(false) => {}
                     Err(e) => {
-                        if !self.loaded {
+                        if !state.loaded {
                             return Err(e);
                         }
-                        self.jobs[index]
+                        state.jobs[index]
                             .0
                             .finish("failed", "inconclusive", e.message, now());
-                        self.save_job(host, index).await?;
+                        state.save_job(host, index).await?;
                     }
                 }
             }
@@ -1651,19 +1883,19 @@ impl Manager {
                 // The sample is already persisted at this point. If scoring
                 // cannot finish before the deadline it records waiting_score
                 // and the next callback retries without another model request.
-                if let Err(e) = self.score_ready(host, index).await {
-                    if !self.loaded {
+                if let Err(e) = state.score_ready(host, index).await {
+                    if !state.loaded {
                         return Err(e);
                     }
-                    self.jobs[index]
+                    state.jobs[index]
                         .0
                         .finish("failed", "inconclusive", e.message, now());
-                    self.save_job(host, index).await?;
+                    state.save_job(host, index).await?;
                 }
             }
 
             if probes.is_empty() {
-                return Ok(deferred);
+                return Ok((state, deferred));
             }
         }
     }
@@ -1673,10 +1905,9 @@ impl Manager {
     fn next_dispatch_delay(&self) -> Option<Duration> {
         let now = now();
         let remaining = self.remaining();
-        self.jobs
-            .iter()
-            .filter_map(|(job, _)| {
-                if !job.active() || job.pending_probe {
+        self.active_jobs()
+            .filter_map(|(_, job)| {
+                if job.pending_probe {
                     return None;
                 }
                 let delay = Duration::from_millis(job.next_at.saturating_sub(now));
@@ -1694,11 +1925,15 @@ impl Manager {
             .min()
     }
 
-    /// Poll CPR's request error log and enqueue the normal detection workflow
-    /// for accounts whose configured status or error code was observed. Failures to
-    /// read the log are recorded for the page but never stop other work.
-    async fn poll_error_triggers(&mut self, host: &HostClient) -> Result<(), PluginFault> {
-        if self.control.config.trigger_error_codes.is_empty() {
+    /// Merge live hits and CPR log entries before checking the shared cooldown.
+    /// Log read failures are reported without blocking live observations.
+    async fn poll_triggers(&mut self, host: &HostClient) -> Result<(), PluginFault> {
+        if self.control.config.trigger_paused {
+            return Ok(());
+        }
+        let poll_logs = !self.control.config.trigger_error_codes.is_empty();
+        let passive = self.control.config.passive.as_ref().filter(|p| p.enabled);
+        if !poll_logs && passive.is_none() {
             return Ok(());
         }
         if self.remaining() < std::time::Duration::from_secs(8) {
@@ -1716,27 +1951,30 @@ impl Manager {
         let previous_error = self.control.error_trigger.error.clone();
         let previous_since = self.control.error_trigger.since;
         self.control.error_trigger.checked_at = Some(started);
-        let records = match host::request_logs(host, since).await {
-            Ok(records) => records,
-            Err(e) => {
-                self.control.error_trigger.error =
-                    Some(format!("读取请求错误日志失败：{}", e.message));
-                if previous_error != self.control.error_trigger.error {
-                    self.save(host).await?;
-                }
-                return Ok(());
-            }
-        };
         self.control.error_trigger.error = None;
-        self.control.error_trigger.since = Some(started);
+        let mut records = vec![];
+        if poll_logs {
+            match host::request_logs(host, since).await {
+                Ok(logs) => {
+                    records = logs;
+                    self.control.error_trigger.since = Some(started);
+                }
+                Err(e) => {
+                    self.control.error_trigger.error =
+                        Some(format!("读取请求错误日志失败：{}", e.message));
+                }
+            }
+        }
         let own_requests: BTreeSet<&str> = self
             .jobs
             .iter()
             .flat_map(|(j, _)| j.attempts.iter())
             .filter_map(|a| a.request_id.as_deref())
             .collect();
+        let hits = self.passive.candidates();
         let mut fresh = vec![];
-        for record in records {
+        // Prefer a passive recheck when both sources match one account.
+        for record in hits.iter().cloned().chain(records) {
             if self.control.error_trigger_seen.contains(&record.key) {
                 continue;
             }
@@ -1747,7 +1985,12 @@ impl Manager {
                     .is_some_and(|id| own_requests.contains(id));
             let codes = &self.control.config.trigger_error_codes;
             let matched = (!own)
-                .then(|| record.codes.iter().find(|c| codes.contains(c)))
+                .then(|| {
+                    record
+                        .codes
+                        .iter()
+                        .find(|c| record.origin != TriggerOrigin::Log || codes.contains(c))
+                })
                 .flatten()
                 .cloned();
             fresh.push((record, matched));
@@ -1756,10 +1999,13 @@ impl Manager {
         // Persist the watermark when entries arrive, an error clears, or the
         // stored value is old enough that a restart would re-read too much.
         let changed = !fresh.is_empty()
-            || previous_error.is_some()
-            || previous_since.is_none_or(|at| started.saturating_sub(at) >= TRIGGER_OVERLAP_MS);
-        let accounts = if fresh.iter().any(|(_, matched)| matched.is_some()) {
-            match host::accounts(host).await {
+            || (self.control.error_trigger.since == Some(started)
+                && previous_since
+                    .is_none_or(|at| started.saturating_sub(at) >= TRIGGER_OVERLAP_MS));
+        let accounts = if passive.is_some_and(|p| p.filtered())
+            || fresh.iter().any(|(_, matched)| matched.is_some())
+        {
+            match self.passive.accounts(host).await {
                 Ok(accounts) => accounts,
                 Err(e) => {
                     // Leave the entries unseen so the next poll retries them.
@@ -1799,19 +2045,30 @@ impl Manager {
             let Some(account) = account.filter(|a| {
                 a.enabled
                     && a.supported
-                    && a.matches_scope(&config.trigger_plans, &config.trigger_groups)
+                    && match record.origin {
+                        TriggerOrigin::Passive(_) => {
+                            passive.is_some_and(|p| a.matches_scope(&p.plans, &p.groups))
+                        }
+                        TriggerOrigin::Log => {
+                            a.matches_scope(&config.trigger_plans, &config.trigger_groups)
+                        }
+                    }
             }) else {
                 continue;
             };
             // One check per account: skip while any detection runs, and for
-            // the cooldown after the previous log-triggered check started.
-            let busy = self.jobs.iter().any(|(j, _)| {
-                j.account_id == account.id
-                    && (j.active()
-                        || (j.source == "error_code"
-                            && started.saturating_sub(j.created_at) < cooldown))
-            });
-            if busy {
+            // the cooldown after the previous log or passive trigger.
+            let observed_at = record.origin.observed_at(started);
+            if self.account_busy(&account.id)
+                || self.jobs.iter().any(|(j, _)| {
+                    j.account_id == account.id
+                        && (j
+                            .finished_at
+                            .is_some_and(|end| j.created_at <= observed_at && observed_at < end)
+                            || (matches!(j.source.as_str(), "error_code" | "passive")
+                                && observed_at.saturating_sub(j.created_at) < cooldown))
+                })
+            {
                 continue;
             }
             let label = account
@@ -1828,11 +2085,24 @@ impl Manager {
             self.control.error_trigger_seen.drain(..keep_from);
         }
         for (account_id, (record, code, label)) in candidates {
+            let is_passive = matches!(record.origin, TriggerOrigin::Passive(_));
             let request = format!("request-log-{}", &banks::hash(record.key.as_bytes())[..32]);
             match self
-                .submit(host, vec![account_id], &request, "error_code", false)
+                .submit_from(
+                    host,
+                    vec![account_id],
+                    &request,
+                    if is_passive {
+                        Trigger::Passive
+                    } else {
+                        Trigger::Log
+                    },
+                    &accounts,
+                    false,
+                )
                 .await
             {
+                Ok(ids) if ids.is_empty() => continue,
                 Ok(ids) => {
                     if let Some(i) = ids
                         .first()
@@ -1843,9 +2113,13 @@ impl Manager {
                             code: code.clone(),
                             request_id: record.request_id,
                             message: record.message,
-                            observed_at: started,
+                            observed_at: record.origin.observed_at(started),
                         });
-                        self.jobs[i].0.message = format!("请求日志出现 {code}，已自动排队检测");
+                        self.jobs[i].0.message = if is_passive {
+                            format!("被动检测命中 {code}，已排队主动检测")
+                        } else {
+                            format!("请求日志出现 {code}，已自动排队检测")
+                        };
                         self.save_job(host, i).await?;
                     }
                     let status = &mut self.control.error_trigger;
@@ -1868,11 +2142,22 @@ impl Manager {
         } else {
             self.progress.set_trigger(self.trigger_status());
         }
+        self.passive.acknowledge(&hits);
         Ok(())
     }
     pub fn trigger_status(&self) -> Value {
         let mut status = serde_json::to_value(&self.control.error_trigger).unwrap();
-        status["enabled"] = json!(!self.control.config.trigger_error_codes.is_empty());
+        let paused = self.control.config.trigger_paused;
+        let passive = !paused
+            && self
+                .control
+                .config
+                .passive
+                .as_ref()
+                .is_some_and(|p| p.enabled);
+        status["passive"] = json!(passive);
+        status["enabled"] =
+            json!(!paused && (passive || !self.control.config.trigger_error_codes.is_empty()));
         status["codes"] = json!(self.control.config.trigger_error_codes);
         status
     }
@@ -1897,19 +2182,16 @@ impl Manager {
                 .saturating_sub(std::time::Duration::from_secs(1)),
         )
     }
-    fn ready_queue(&self, visited: &BTreeSet<usize>) -> Vec<usize> {
+    fn ready_queue(&self, visited: &BTreeSet<String>) -> Vec<usize> {
         // Alternate sources within a pass. Stable ties keep submission order.
         let mut queue: Vec<(usize, (u8, u8, u8))> = self
-            .jobs
-            .iter()
-            .enumerate()
-            .filter(|(i, (j, _))| {
-                !visited.contains(i)
-                    && j.active()
+            .active_jobs()
+            .filter(|(_, j)| {
+                !visited.contains(&j.id)
                     && (!j.pending_probe || j.pending_outcome.is_some())
                     && j.next_at <= now()
             })
-            .map(|(i, (j, _))| {
+            .map(|(i, j)| {
                 (
                     i,
                     (
@@ -1967,35 +2249,51 @@ impl Manager {
     ) -> Result<(), PluginFault> {
         let j = &mut self.jobs[i].0;
         let score_unranked = score.as_ref().is_some_and(|s| s.results.is_empty());
+        let method = j.current_method();
+        let confirmation = j.confirming_method();
         j.rounds.push(Round {
             number: j.rounds.len() as u32 + 1,
             verdict: verdict.into(),
             score,
             audio,
+            method: Some(method),
+            confirmation,
+            top_p: j
+                .attempts
+                .last()
+                .and_then(|a| a.diagnostics.as_ref())
+                .and_then(|d| d.top_p),
             finished_at: now(),
         });
         j.samples.clear();
         j.challenges.clear();
         j.round_attempts = 0;
+        let method_rounds = j
+            .rounds
+            .iter()
+            .rev()
+            .take_while(|r| r.method.unwrap_or(method) == method && r.confirmation == confirmation)
+            .count() as u32;
+        let exhausted = method_rounds
+            >= j.config.confirmation_rounds + j.config.low_confidence_retries
+            || verdict == "low_confidence" && j.low_retries_used >= j.config.low_confidence_retries;
+        if j.has_method_workflow()
+            && (!matches!(verdict, "suspected" | "low_confidence") || exhausted)
+        {
+            let verdict = match verdict {
+                "suspected" | "low_confidence" => "inconclusive",
+                other => other,
+            };
+            let message = match verdict {
+                "degraded" => "命中降智信号",
+                "no_match" => "未命中降智信号",
+                _ => "证据不足",
+            };
+            return self.finish_method(host, i, verdict, message.into()).await;
+        }
         match verdict {
-            "degraded" => {
-                j.finish("completed", "degraded", "已确认降智", now());
-                if j.config.auto_disable {
-                    j.disable_state = "pending".into();
-                }
-                if j.config.auto_move_group {
-                    j.group_state = "pending".into();
-                }
-                if j.config.notify_reauth_on_degraded {
-                    j.reauth_notify_state = "pending".into();
-                }
-                j.action_message();
-            }
+            "degraded" => j.finish_detection(verdict, "已确认降智", now()),
             "suspected" | "low_confidence" => {
-                let exhausted = j.rounds.len() as u32
-                    >= j.config.confirmation_rounds + j.config.low_confidence_retries
-                    || verdict == "low_confidence"
-                        && j.low_retries_used >= j.config.low_confidence_retries;
                 if exhausted {
                     j.finish(
                         "completed",
@@ -2019,23 +2317,80 @@ impl Manager {
                     j.next_at = now() + u64::from(j.config.retry_delay_seconds) * 1000;
                 }
             }
-            "no_match" => {
-                j.finish("completed", "no_match", "未降智", now());
-                if j.should_restore_group() {
-                    j.group_state = "pending".into();
-                    j.action_message();
-                }
-            }
+            "no_match" => j.finish_detection(verdict, "未降智", now()),
             _ => j.finish(
                 "completed",
                 "inconclusive",
-                "概率未达到降智判定阈值，证据不足",
+                if method == DetectionMethod::TopP {
+                    "上游 top_p 缺失或无法判定，证据不足"
+                } else {
+                    "概率未达到降智判定阈值，证据不足"
+                },
                 now(),
             ),
         }
         if j.active() {
             self.progress
                 .phase(&j.id, "waiting_retest", json!({"nextAt":j.next_at}));
+        }
+        self.save_probe_job(host, i).await
+    }
+
+    async fn finish_method(
+        &mut self,
+        host: &HostClient,
+        i: usize,
+        verdict: &str,
+        message: String,
+    ) -> Result<(), PluginFault> {
+        let j = &mut self.jobs[i].0;
+        let confirmation = j.confirming_method();
+        j.method_results.push(MethodResult {
+            method: j.current_method(),
+            verdict: verdict.into(),
+            confirmation,
+            message,
+        });
+        j.samples.clear();
+        j.challenges.clear();
+        j.round_attempts = 0;
+        j.consecutive = 0;
+        j.low_retries_used = 0;
+        let primary_left = j.method_results.len() < j.config.methods().len();
+        let needs_confirmation = j.confirming_method() && j.has_primary_hit();
+        if primary_left || needs_confirmation {
+            j.verdict = if needs_confirmation { "suspected" } else { "" }.into();
+            j.message = format!(
+                "等待{}：{}",
+                if needs_confirmation {
+                    "复检"
+                } else {
+                    "检测"
+                },
+                j.current_method().label()
+            );
+            j.next_at = now();
+            self.progress.phase(&j.id, "next_challenge", json!({}));
+        } else if j
+            .method_results
+            .iter()
+            .all(|result| result.verdict == "failed")
+        {
+            let reason = j.method_results.last().unwrap().message.clone();
+            j.finish("failed", "inconclusive", reason, now());
+            if j.can_disable() {
+                j.disable_state = "pending".into();
+                j.action_message();
+            }
+        } else {
+            let verdict = j.method_verdict();
+            let message = match verdict {
+                "degraded" => "已确认降智",
+                "no_match" => "未降智",
+                _ if confirmation => "复检未确认降智，证据不足",
+                _ => "检测证据不足",
+            };
+            j.finish_detection(verdict, message, now());
         }
         self.save_probe_job(host, i).await
     }
@@ -2068,7 +2423,7 @@ impl Manager {
         if self.jobs[i].0.status == "queued" {
             let ident = self.check_identity(host, i).await?;
             self.jobs[i].0.identity = Some(ident);
-            if self.jobs[i].0.config.detection_method == DetectionMethod::Fingerprint {
+            if self.jobs[i].0.config.uses_fingerprint() {
                 let bank = self.active_bank();
                 self.jobs[i].0.bank_hash = Some(bank.hash);
                 self.jobs[i].0.bank_commit = Some(bank.commit);
@@ -2080,18 +2435,22 @@ impl Manager {
         if self.jobs[i].0.challenges.is_empty() {
             self.progress
                 .phase(&self.jobs[i].0.id, "preparing", json!({}));
-            if self.jobs[i].0.config.detection_method == DetectionMethod::Audio {
-                self.jobs[i].0.challenges = vec![Challenge {
-                    id: format!("audio-probe-{}", uuid::Uuid::new_v4()),
-                    prompt:
-                        "Answer only AUDIO if there is an audio attachment, otherwise answer NONE."
-                            .into(),
+            let job = &mut self.jobs[i].0;
+            let method = job.current_method();
+            if method == DetectionMethod::Fingerprint {
+                job.challenges = crate::engine::challenges(job.config.challenges_per_round)?;
+                self.prepare_score(host, i).await?;
+            } else {
+                let prompt = if method == DetectionMethod::TopP {
+                    "Reply with only OK."
+                } else {
+                    "Answer only AUDIO if there is an audio attachment, otherwise answer NONE."
+                };
+                job.challenges = vec![Challenge {
+                    id: format!("probe-{}", uuid::Uuid::new_v4()),
+                    prompt: prompt.into(),
                     expected_count: 0,
                 }];
-            } else {
-                self.jobs[i].0.challenges =
-                    crate::engine::challenges(self.jobs[i].0.config.challenges_per_round)?;
-                self.prepare_score(host, i).await?;
             }
             self.save_job(host, i).await?;
         }
@@ -2219,7 +2578,9 @@ impl Manager {
         self.progress
             .phase(&self.jobs[i].0.id, "validating", json!({}));
         let audio = outcome.diagnostics.audio;
-        let (numbers, error) = if j.config.detection_method == DetectionMethod::Audio {
+        let top_p = outcome.diagnostics.top_p;
+        let method = j.current_method();
+        let (numbers, error) = if method != DetectionMethod::Fingerprint {
             (None, outcome.error)
         } else if let Some(text) = &outcome.text {
             match crate::engine::sample(text, outcome.expected_count, outcome.diagnostics.partial) {
@@ -2247,11 +2608,23 @@ impl Manager {
             error: error.clone(),
             diagnostics: Some(outcome.diagnostics),
         });
-        if j.config.detection_method == DetectionMethod::Audio
+        if method == DetectionMethod::Audio
             && let Some(signal) = audio
         {
-            let verdict = j.confirm_hit(signal == AudioSignal::Unsupported);
+            let verdict = match signal {
+                AudioSignal::Unsupported | AudioSignal::NotDetected => j.confirm_hit(true),
+                AudioSignal::TooShort | AudioSignal::Accepted => j.confirm_hit(false),
+            };
             self.finish_round(host, i, verdict, None, audio).await?;
+            return Ok(false);
+        }
+        if method == DetectionMethod::TopP && error.is_none() {
+            let verdict = match top_p {
+                Some(0.98) => j.confirm_hit(true),
+                Some(1.0) => j.confirm_hit(false),
+                _ => "inconclusive",
+            };
+            self.finish_round(host, i, verdict, None, None).await?;
             return Ok(false);
         }
         let sampled;
@@ -2287,6 +2660,17 @@ impl Manager {
             .into();
             sampled = true;
         } else if permanent || j.round_attempts > j.config.failure_retries {
+            if j.has_method_workflow() && !permanent {
+                return self
+                    .finish_method(
+                        host,
+                        i,
+                        "failed",
+                        error.unwrap_or_else(|| "采样失败".into()),
+                    )
+                    .await
+                    .map(|()| false);
+            }
             j.finish(
                 "failed",
                 "inconclusive",

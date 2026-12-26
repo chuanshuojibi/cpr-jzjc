@@ -192,19 +192,9 @@ pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
                 enabled: a["enabled"].as_bool().unwrap_or(false),
                 status: a["status"].as_str().unwrap_or("unknown").into(),
                 plan_type: a["planType"].as_str().map(|s| s.trim().to_lowercase()),
-                groups: a["groups"]
-                    .as_array()
-                    .map(|g| {
-                        g.iter()
-                            .filter_map(|g| {
-                                Some(Group {
-                                    id: g["id"].as_str()?.into(),
-                                    name: g["name"].as_str()?.into(),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                // Missing/malformed memberships cannot safely be recorded as ungrouped.
+                groups: serde_json::from_value(a["groups"].clone())
+                    .map_err(|_| fault("账户分组信息缺失或格式错误"))?,
                 supported: a["provider"] == "openai",
             });
         }
@@ -219,11 +209,26 @@ pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
     Err(fault("账户数量超过100000"))
 }
 
-/// One failed upstream attempt or request read from the CPR error log.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TriggerOrigin {
+    Log,
+    Passive(u64),
+}
+impl TriggerOrigin {
+    pub fn observed_at(self, fallback: u64) -> u64 {
+        match self {
+            Self::Log => fallback,
+            Self::Passive(at) => at,
+        }
+    }
+}
+
+/// One log entry or a live observation awaiting the same queue checks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RequestLog {
     /// Stable identity of the log entry, used for persistent deduplication.
     pub key: String,
+    pub origin: TriggerOrigin,
     pub request_id: Option<String>,
     pub account_id: Option<String>,
     pub account_name: Option<String>,
@@ -372,6 +377,7 @@ pub fn parse_request_log(item: &Value) -> Option<RequestLog> {
     matches.extend(codes.into_iter().map(TriggerCode::Http));
     Some(RequestLog {
         key: format!("{source}:{id}"),
+        origin: TriggerOrigin::Log,
         request_id: first(item, &["requestId", "request_id"])
             .and_then(value_string)
             .or_else(|| (source != "ops_event").then(|| id.clone())),
@@ -556,10 +562,10 @@ fn probe_failure(error: &PluginFault) -> Option<ProbeFailure> {
 /// Pin every probe to its submitted account. The host resolves credentials and
 /// the account's configured outbound proxy from this account ID; omitting it
 /// would allow normal account selection to choose a different route.
-fn model_execute_request(account_id: &str, cfg: &crate::domain::Config) -> ModelExecuteRequest {
+fn model_execute_request(account_id: &str, key_id: &str, model: &str) -> ModelExecuteRequest {
     ModelExecuteRequest {
-        client_key_id: Some(cfg.key_id.clone()),
-        model: cfg.request_model.clone(),
+        client_key_id: Some(key_id.into()),
+        model: model.into(),
         protocol: "openai".into(),
         operation: ModelOperation::Generate,
         provider: Some("openai".into()),
@@ -567,9 +573,6 @@ fn model_execute_request(account_id: &str, cfg: &crate::domain::Config) -> Model
         previous_response_id: None,
     }
 }
-
-// The repository's deterministic 10 ms, 8 kHz mono sample.
-const AUDIO_PROBE_WAV: &str = "UklGRnQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YVAAAAB0aImYkIaSjX2gcWh/cJyRY4N4jGRza45qZY1xkWFpk5tzlZqNe315f51pmXWEk4eenZZri2hxZJJ0n5hyeW+HimGGgImAnoZzhHVtbHWXmg==";
 
 // A generic invalid_value can refer to any parameter. Only match the model's
 // explicit modality rejection or the specific short-clip validation result.
@@ -639,26 +642,11 @@ pub async fn execute(
     progress: std::sync::Arc<crate::progress::Progress>,
 ) -> Result<ExecutionResult, Box<ExecutionError>> {
     let cfg = &job.config;
-    let body = if cfg.detection_method == DetectionMethod::Audio {
-        json!({
-            "model": cfg.request_model,
-            "input": [{"role":"user","content":[
-                {"type":"input_audio","audio_url":format!("data:audio/wav;base64,{AUDIO_PROBE_WAV}")},
-                {"type":"input_text","text":prompt}
-            ]}],
-            "instructions": "Answer concisely.",
-            "stream": true,
-            "store": false
-        })
+    let method = job.current_method();
+    let model = if method == DetectionMethod::Fingerprint {
+        &cfg.request_model
     } else {
-        let mut body = json!({"model":cfg.request_model,"input":[{"role":"user","content":[{"type":"input_text","text":prompt}]}],"stream":true,"store":false,"max_output_tokens":cfg.max_output_tokens});
-        if let Some(t) = cfg.temperature {
-            body["temperature"] = json!(t);
-        }
-        if !cfg.reasoning_effort.is_empty() {
-            body["reasoning"] = json!({"effort":cfg.reasoning_effort});
-        }
-        body
+        crate::domain::ASTRA_MODEL
     };
     let mut stream = None;
     let mut request_id = None;
@@ -680,10 +668,43 @@ pub async fn execute(
             .min(u128::from(u64::MAX)) as u64
     });
     let request = async {
+        let body = if method == DetectionMethod::Audio {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            let wav = STANDARD.encode(include_bytes!("../../demo.wav"));
+            json!({
+                "model": model,
+                "input": [{"role":"user","content":[
+                    {"type":"input_audio","audio_url":format!("data:audio/wav;base64,{wav}")},
+                    {"type":"input_text","text":prompt}
+                ]}],
+                "instructions": "Answer concisely.",
+                "stream": true,
+                "store": false
+            })
+        } else if method == DetectionMethod::TopP {
+            // Leave top_p unset so the response reflects the upstream default.
+            json!({
+                "model": model,
+                "input": [{"role":"user","content":[{"type":"input_text","text":prompt}]}],
+                "reasoning": {"effort":"low"},
+                "stream": true,
+                "store": false
+            })
+        } else {
+            let mut body = json!({"model":model,"input":[{"role":"user","content":[{"type":"input_text","text":prompt}]}],"stream":true,"store":false,"max_output_tokens":cfg.max_output_tokens});
+            if let Some(t) = cfg.temperature {
+                body["temperature"] = json!(t);
+            }
+            if !cfg.reasoning_effort.is_empty() {
+                body["reasoning"] = json!({"effort":cfg.reasoning_effort});
+            }
+            body
+        };
         let r = host
             .call(
                 "host.model.execute_stream",
-                serde_json::to_value(model_execute_request(&job.account_id, cfg)).unwrap(),
+                serde_json::to_value(model_execute_request(&job.account_id, &cfg.key_id, model))
+                    .unwrap(),
                 serde_json::to_vec(&body).unwrap(),
             )
             .await
@@ -775,6 +796,8 @@ pub async fn execute(
     };
     let diagnostics = crate::domain::ProbeDiagnostics {
         audio: None,
+        method: Some(method),
+        top_p: response.top_p,
         kind: kind.into(),
         elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         received_bytes: response.received_bytes,
@@ -789,17 +812,19 @@ pub async fn execute(
         ),
         failure: None,
     };
-    if cfg.detection_method == DetectionMethod::Audio && !progress.is_cancelled(&job.id) {
+    if method == DetectionMethod::Audio && !progress.is_cancelled(&job.id) {
         let signal = match &result {
             Ok(Err(e)) => response.audio.or_else(|| audio_fault(e)),
-            Ok(Ok(()))
-                if kind == "completed"
-                    && response
-                        .text()
-                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("AUDIO")) =>
-            {
-                Some(AudioSignal::Accepted)
-            }
+            Ok(Ok(())) if kind == "completed" => response.text().and_then(|text| {
+                let reply = text.trim();
+                if reply.eq_ignore_ascii_case("AUDIO") {
+                    Some(AudioSignal::Accepted)
+                } else if reply.eq_ignore_ascii_case("NONE") {
+                    Some(AudioSignal::NotDetected)
+                } else {
+                    None
+                }
+            }),
             _ => None,
         };
         if let Some(signal) = signal {
@@ -815,9 +840,20 @@ pub async fn execute(
             });
         }
     }
+    if method == DetectionMethod::TopP
+        && kind == "completed"
+        && !matches!(&result, Ok(Err(_)))
+        && !progress.is_cancelled(&job.id)
+    {
+        return Ok(ExecutionResult {
+            request_id,
+            text: None,
+            diagnostics,
+        });
+    }
     // Only clean EOF, an output limit, or our own deadline can salvage text.
     // Protocol errors, explicit upstream failures and cancellation stay failures.
-    if cfg.detection_method == DetectionMethod::Fingerprint
+    if method == DetectionMethod::Fingerprint
         && (response.terminal.is_some() || timed_out || matches!(&result, Ok(Ok(()))))
         && !progress.is_cancelled(&job.id)
         && let Some(text) = response.text()
@@ -897,7 +933,7 @@ pub async fn execute(
                 .take(240)
                 .collect()
         } else if message == "模型回答为空或缺少有效正文" {
-            if cfg.detection_method == DetectionMethod::Audio {
+            if method == DetectionMethod::Audio {
                 "未收到明确的音频检测信号".into()
             } else {
                 message
@@ -919,6 +955,7 @@ pub async fn execute(
 #[derive(Default)]
 struct StreamResponse {
     audio: Option<AudioSignal>,
+    top_p: Option<f64>,
     received_bytes: usize,
     pending: Vec<u8>,
     delta: String,
@@ -994,6 +1031,9 @@ impl StreamResponse {
 
     fn event(&mut self, value: Value) -> Result<(), PluginFault> {
         match value["type"].as_str().unwrap_or("") {
+            "response.created" => {
+                self.top_p = value.pointer("/response/top_p").and_then(Value::as_f64);
+            }
             "response.output_text.delta" => {
                 self.delta.push_str(value["delta"].as_str().unwrap_or(""));
             }
@@ -1003,6 +1043,17 @@ impl StreamResponse {
             "response.completed" | "response.incomplete" => {
                 self.snapshot(&value["response"]);
                 if value["type"] == "response.completed" {
+                    if value["response"]["status"]
+                        .as_str()
+                        .is_some_and(|s| s != "completed")
+                        || !value["response"]["error"].is_null()
+                    {
+                        return Err(fault("模型未完整结束 upstream_error"));
+                    }
+                    self.top_p = value
+                        .pointer("/response/top_p")
+                        .and_then(Value::as_f64)
+                        .or(self.top_p);
                     self.terminal = Some("completed");
                 } else if value["response"]["incomplete_details"]["reason"] == "max_output_tokens" {
                     self.terminal = Some("output_limit");
@@ -1208,8 +1259,7 @@ mod tests {
 
     #[test]
     fn model_request_pins_account_for_proxy_routing() {
-        let request =
-            model_execute_request("account-with-proxy", &crate::domain::Config::default());
+        let request = model_execute_request("account-with-proxy", "", "gpt-6.1-sol");
         let value = serde_json::to_value(request).unwrap();
         assert_eq!(value["account_id"], "account-with-proxy");
         assert_eq!(value["provider"], "openai");

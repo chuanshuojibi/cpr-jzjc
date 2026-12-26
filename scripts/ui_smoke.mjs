@@ -7,7 +7,7 @@ import { createTheme, createThemeVars } from '../frontend/node_modules/@codex-pr
 const root=resolve(import.meta.dirname,'..')
 // UI_DIST / UI_SHOTS let parallel builds run side by side without sharing frontend/dist.
 const dist=resolve(root,process.env.UI_DIST||'frontend/dist'),shots=resolve(root,process.env.UI_SHOTS||'.cache')
-const fixture=JSON.parse(await readFile(resolve(root,'.cache/ui-fixture.json'),'utf8'))
+const fixture=JSON.parse(await readFile(resolve(root,process.env.UI_FIXTURE||'.cache/ui-fixture.json'),'utf8'))
 // Expected top candidate comes from the fixture: it is whatever lm-detector scored for the mock reply.
 const topScore=fixture.report.rounds[0].score,topModel=topScore.prediction.replace(/[.]/g,'\\.'),topPercent=`${(topScore.probability*100).toFixed(1)}%`.replace('.','\\.')
 fixture.bootstrap.groups.push({id:'group-normal',name:'正常组'})
@@ -18,13 +18,26 @@ try {
   const errors=[];page.on('pageerror',e=>errors.push(e.message))
   await page.addInitScript(f=>{
     f.revision=1
+    if(location.search==='?migration')Object.assign(f.bootstrap.config,{reviewScheduleActions:true,autoMoveGroup:false})
+    if(location.search==='?original') {
+      for(const i of [0,2,3]) {
+        f.accounts[i].groups=[f.bootstrap.groups.find(g=>g.id==='group-degraded')]
+        f.accounts[i].originalGroupIds=i===2?[]:['group-test','group-normal']
+      }
+      f.bootstrap.config.manualRestoreOriginal=true
+    }
     if(location.search==='?batch')f.bootstrap.config.targetGroupId='group-degraded'
     if(location.search==='?group-badges') {
       f.bootstrap.config.targetGroupId='group-degraded'
-      f.bootstrap.config.triggerPendingGroupId='group-test'
+      f.bootstrap.config.pendingGroupId='group-test'
       f.accounts[0].groups=f.bootstrap.groups.slice(0,2)
     }
     window.__calls=[];window.__fixture=f
+    if(location.search==='?account-race')window.holdNext='api/accounts'
+    if(location.search==='?responsive'){
+      f.bootstrap.config.triggerPlans=['team']
+      window.pendingProgress=[]
+    }
     // RS plugin pages may run outside a secure context where randomUUID is absent.
     try { Object.defineProperty(globalThis.crypto, 'randomUUID', { configurable:true, value:undefined }) } catch {}
     window.__randomUuidFallback = typeof globalThis.crypto?.randomUUID !== 'function'
@@ -32,13 +45,29 @@ try {
     window.codexProxyPlugin={version:2,theme:'light',async request(input){
       window.__calls.push(input)
       const b=f.bootstrap;let result={ok:true}
+      if(location.search==='?account-race' && input.path==='api/progress' && !f.disabled) {
+        f.disabled=true
+        f.accounts[1].enabled=false
+        b.jobs[0].disableState=f.report.disableState='disabled'
+      }
+      if(location.search==='?retry-config' && input.path==='api/bootstrap' && !f.failedConfig){
+        f.failedConfig=true
+        throw new Error('模拟配置读取失败')
+      }
+      if(location.search==='?responsive' && input.path==='api/accounts' && !window.failAccounts){
+        await new Promise(resolve=>{window.failAccounts=resolve})
+        throw new Error('模拟账户读取失败')
+      }
       if(input.path==='api/bootstrap')result=b
+      else if(location.search==='?account-race' && input.path==='api/accounts')result={accounts:f.accounts,nextOffset:null}
       else if(input.path==='api/accounts'){
         const offset=Number(new URLSearchParams(input.query).get('pageOffset')||0),end=Math.min(offset+13,f.accounts.length)
         result={accounts:f.accounts.slice(offset,end),nextOffset:null,pagination:{field:'accounts',snapshot:'ui-accounts',nextOffset:end<f.accounts.length?end:null}}
       }
       else if(input.path==='api/progress'){const revision='ui:'+f.revision,changed=new URLSearchParams(input.query).get('since')!==revision;result={revision,changed,dispatchReady:f.dispatchReady,jobs:changed?b.jobs:null,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}}
       else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}
+      else if(input.path==='api/passive')result={accounts:Array.from({length:65},(_,i)=>({accountId:i?'sample-'+i:'acct-test',requestId:i?'request-'+i:'request-passive',model:'gpt-6.3-astra',at:Date.now()-i*1000,reason:i===1?'Safety 已开启':'top_p 命中',normalCount:i===2?0:i===4?123456:120-i,abnormalCount:i===2||i===1?0:3+i,matched:i===2?null:i!==1,inScope:i!==3,signals:{websocket:i!==1,topP:0.98,explicit:i===1,safety:i===1?true:null}})),dropped:0}
+      else if(input.path==='api/passive/reset')result={ok:true}
       else if(input.path==='api/report')result=f.report
       else if(input.path==='api/models')result={models:['gpt-6.1-sol','gpt-5.6-luna']}
       else if(input.path==='api/schedules/run'){result={matched:1,submitted:1,busy:0,overlap:0}}
@@ -47,17 +76,34 @@ try {
       else if(input.path==='api/delete'){const data=JSON.parse(input.body),ids=data.ids||[data.id];let skipped=0;b.jobs=b.jobs.filter(j=>{if(!ids.includes(j.id))return true;if(['queued','running'].includes(j.status)){skipped++;return true}return false});result={deleted:ids.length-skipped,skipped}}
       else if(input.path==='api/retry-group'){f.report.groupState=b.jobs[0].groupState='moved';f.report.groupError=null;f.report.message=b.jobs[0].message='已确认降智；已关闭账户调度；已移入指定分组';f.revision++}
       else if(input.path==='api/dispatch' && f.dispatchReady)await new Promise(resolve=>{window.finishDispatch=resolve})
-      else if(input.path==='api/move-normal'||input.path==='api/move-degraded'){
+      else if(input.path==='api/move-normal' && JSON.parse(input.body).accountId){
+        f.accounts.find(a=>a.id===JSON.parse(input.body).accountId).groups=[b.groups.find(g=>g.id==='group-test')]
+        result={moved:true}
+      }
+      else if(['api/move-normal','api/move-degraded','api/move-original'].includes(input.path)){
         const {accountIds,targetGroupIds}=JSON.parse(input.body)
         if(f.failMove) return {status:400,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify({error:{message:'模拟移组失败'}})).buffer}
-        for(const a of f.accounts)if(accountIds.includes(a.id))a.groups=targetGroupIds.map(id=>b.groups.find(g=>g.id===id))
+        for(const a of f.accounts)if(accountIds.includes(a.id)){
+          a.groups=targetGroupIds.map(id=>b.groups.find(g=>g.id===id))
+          delete a.originalGroupIds
+        }
         result={movedIds:accountIds}
       }
       else if(input.path==='api/submit')result={submitted:['ui-test']}
       else if(input.path==='api/banks/check'){b.banks.update.available={...b.banks.active,commit:'b'.repeat(40),hash:'c'.repeat(64)};b.banks.update.added=['new-model'];b.banks.update.checkedAt=Date.now();result=b.banks}
       else if(input.path==='api/banks/apply'){b.banks.previous=b.banks.active;b.banks.active=b.banks.update.available;b.banks.update.available=null;result=b.banks}
       else if(input.path==='api/banks/rollback'){[b.banks.active,b.banks.previous]=[b.banks.previous,b.banks.active];result=b.banks}
-      return {status:200,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify(result)).buffer}
+      if(location.search==='?responsive' && input.path==='api/progress') {
+        if(!window.pendingProgress.length)result.jobs=[]
+        const outcome=await new Promise(resolve=>window.pendingProgress.push(resolve))
+        if(outcome==='fail')throw new Error('模拟进度刷新失败')
+      }
+      const body=new TextEncoder().encode(JSON.stringify(result)).buffer
+      if(window.holdNext===input.path){
+        window.holdNext=null
+        await new Promise(resolve=>{window.releaseSnapshot=resolve})
+      }
+      return {status:200,contentType:'application/json',body}
     }}
   },fixture)
   await page.route('http://plugin.test/**',async route=>{
@@ -65,10 +111,172 @@ try {
       await route.fulfill({contentType:'text/html',body:'<iframe src="/" sandbox="allow-scripts" style="width:100%;height:100vh;border:0"></iframe>'});return
     }
     if(new URL(route.request().url()).pathname==='/tall-host.html') {
-      await route.fulfill({contentType:'text/html',body:'<body style="margin:0"><header style="height:80px"></header><main style="height:calc(100vh - 80px);overflow:auto"><iframe src="/" sandbox="allow-scripts" style="display:block;width:100%;height:6000px;border:0"></iframe></main>'});return
+      await route.fulfill({contentType:'text/html',body:'<body style="margin:0"><header style="height:80px"></header><main style="height:calc(100vh - 80px);overflow:auto"><iframe src="/?batch" sandbox="allow-scripts" style="display:block;width:100%;height:6000px;border:0"></iframe></main>'});return
     }
     try {const url=new URL(route.request().url()); const file=resolve(dist,url.pathname==='/'?'index.html':'.'+url.pathname);assert(file.startsWith(dist+'/'));const body=await readFile(file);await route.fulfill({body,contentType:({'.html':'text/html','.js':'text/javascript','.css':'text/css'})[extname(file)] || 'application/octet-stream'})}catch{await route.fulfill({status:404,body:''})}
   })
+  // A delayed account list must not block editing, saving or retrying the directory.
+  await page.goto('http://plugin.test/?responsive')
+  await page.waitForFunction(()=>window.failAccounts && window.pendingProgress.length===1)
+  await page.getByRole('button',{name:'参数配置',exact:true}).click()
+  const editCooldown=page.getByRole('spinbutton',{name:'检测冷却时间（分钟）',exact:true})
+  await editCooldown.fill('17')
+  await page.getByRole('button',{name:'日志触发',exact:true}).click()
+  assert.ok(await page.getByLabel('日志触发订阅筛选',{exact:true}).isDisabled())
+  await page.getByRole('button',{name:'检测请求',exact:true}).click()
+  await page.evaluate(()=>window.failAccounts())
+  await page.getByText(/模拟账户读取失败/).waitFor()
+  assert.equal(await editCooldown.inputValue(),'17')
+  const saveSettings=page.getByRole('button',{name:'保存全部参数',exact:true})
+  await saveSettings.click()
+  await page.getByText('参数已保存。',{exact:true}).waitFor()
+  assert.ok(await saveSettings.isEnabled())
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPlans),['team'])
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/jobs').length),0)
+  await page.waitForFunction(()=>window.pendingProgress.length===2)
+  await page.evaluate(()=>window.pendingProgress[1]('fail'))
+  await page.getByText(/任务进度刷新失败，将自动重试/).waitFor()
+  await page.evaluate(()=>window.pendingProgress[0]('stale'))
+  await editCooldown.fill('18')
+  await page.getByRole('button',{name:'重试读取账户'}).click()
+  await page.getByText('正在读取账户列表…').waitFor({state:'hidden'})
+  assert.equal(await editCooldown.inputValue(),'18')
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/bootstrap').length),1)
+  await page.getByRole('button',{name:'日志触发',exact:true}).click()
+  assert.ok(await page.getByLabel('日志触发订阅筛选',{exact:true}).isEnabled())
+  await page.getByRole('button',{name:'检测历史',exact:true}).click()
+  await page.getByRole('button',{name:'报告',exact:true}).first().waitFor()
+  await page.waitForFunction(()=>window.pendingProgress.length===3)
+  await page.evaluate(()=>window.pendingProgress[2]('recover'))
+  await page.getByText(/任务进度刷新失败/).waitFor({state:'hidden'})
+
+  // Retrying a failed bootstrap keeps the independently loaded account list.
+  await page.goto('http://plugin.test/?retry-config')
+  await page.getByText('user@example.com',{exact:true}).first().waitFor()
+  const accountsCalls=await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/accounts').length)
+  await page.getByRole('button',{name:'重试读取配置'}).click()
+  await page.getByRole('button',{name:'参数配置',exact:true}).click()
+  await saveSettings.waitFor()
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/accounts').length),accountsCalls)
+
+  // Deliver stale directory and report responses only after their replacements.
+  await page.goto('http://plugin.test/?account-race')
+  const releaseSnapshot=()=>page.evaluate(async()=>{
+    window.releaseSnapshot()
+    window.releaseSnapshot=null
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+  })
+  const raceRow=page.getByRole('row').filter({hasText:'user@example.com'})
+  await raceRow.getByText('已停用',{exact:true}).waitFor({timeout:5000})
+  await releaseSnapshot()
+  assert.equal(await raceRow.locator('.account-status').innerText(),'已停用')
+  await page.evaluate(()=>{window.holdNext='api/accounts'})
+  await page.getByRole('button',{name:'刷新账户',exact:true}).click()
+  await page.waitForFunction(()=>!!window.releaseSnapshot)
+  await raceRow.getByRole('button',{name:'移回正常',exact:true}).click()
+  await raceRow.getByText('测试组',{exact:true}).waitFor({timeout:5000})
+  await releaseSnapshot()
+  assert.equal(await raceRow.locator('.group-pill').innerText(),'测试组')
+
+  await raceRow.getByRole('button',{name:'报告',exact:true}).click()
+  await page.getByRole('button',{name:'刷新报告',exact:true}).waitFor()
+  await page.evaluate(()=>{
+    const f=window.__fixture
+    window.holdNext='api/report'
+    f.bootstrap.jobs[0].groupState=f.report.groupState='moved'
+    f.revision++
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await page.waitForFunction(()=>!!window.releaseSnapshot)
+  await page.evaluate(()=>{window.__fixture.report.accountName='重新读取的账户名称'})
+  await page.getByRole('button',{name:'刷新报告',exact:true}).click()
+  await page.getByText('重新读取的账户名称',{exact:true}).waitFor()
+  await releaseSnapshot()
+  assert.equal(await page.locator('.rpt-who-text b').innerText(),'重新读取的账户名称')
+  await page.goto('http://plugin.test/?passive-report')
+  await page.getByRole('button',{name:'检测历史',exact:true}).click()
+  for (const [width,transport,reason,sample,safety,display] of [
+    [1440,'HTTP','Safety 缺失','缺失','无','未返回'],
+    [390,'HTTP','Safety 已关闭','0.98','false','已关闭'],
+    [320,'WebSocket','top_p 命中','0.98','无','不适用'],
+  ]) {
+    await page.setViewportSize({width,height:940})
+    await page.evaluate(({transport,reason,sample,safety})=>{
+      const report=window.__fixture.report
+      report.source='passive'
+      report.trigger={code:transport+' · '+reason,requestId:'req-observation-1234',observedAt:Date.now()-60000,
+        message:['上游模型 gpt-6.3-astra',transport,reason,'top_p = '+sample,'Safety Buffering = '+safety].join(' · ')}
+    },{transport,reason,sample,safety})
+    await page.getByRole('button',{name:'报告',exact:true}).first().click()
+    const detail=page.getByRole('region',{name:'触发来源',exact:true})
+    await detail.getByText(reason,{exact:true}).waitFor()
+    assert.deepEqual(await detail.locator('.signals dd').allTextContents().then(values=>values.map(v=>v.trim())),[sample,display])
+    assert.ok(await detail.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    await detail.screenshot({path:resolve(shots,'observation-'+width+'.png'),animations:'disabled'})
+    await page.keyboard.press('Escape')
+    await detail.waitFor({state:'hidden'})
+  }
+  await page.setViewportSize({width:1440,height:1050})
+  await page.getByRole('button',{name:'请求观测',exact:true}).click()
+  const list=page.getByRole('region',{name:'账户观测列表'})
+  await list.waitFor()
+  assert.equal(await list.locator('article').count(),20)
+  assert.deepEqual((await list.locator('.captions span').allTextContents()).slice(2,4),['请求数','协议'])
+  const requests=list.locator('.request-count').first()
+  assert.equal(await requests.textContent(),'123/120/3')
+  assert.equal(await requests.getAttribute('aria-label'),'总请求数 123，正常 120，异常 3')
+  assert.deepEqual(await requests.locator('span').evaluateAll(nodes=>nodes.map(n=>getComputedStyle(n).color)),
+    await page.evaluate(()=>['--label-2','--green-text','--red-text'].map(name=>{
+      const el=document.createElement('span');el.style.color='var('+name+')';document.body.append(el)
+      const color=getComputedStyle(el).color;el.remove();return color
+    })))
+  await list.locator('.row').first().click()
+  await list.getByText('request-passive',{exact:true}).waitFor()
+  await list.getByText('WS 只看 top_p，不检查安全缓冲。',{exact:true}).first().waitFor()
+  for (const width of [1440,1100,840,390,320]) {
+    await page.setViewportSize({width,height:900})
+    assert.ok(await requests.isVisible())
+    assert.ok(await requests.evaluate(el=>el.getBoundingClientRect().right<=el.nextElementSibling.getBoundingClientRect().left))
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'observations overflow at '+width)
+    await page.screenshot({path:resolve(shots,'requests-'+width+'.png'),animations:'disabled'})
+  }
+  await page.evaluate(()=>{for(const [k,v] of Object.entries(window.__fixture.themes.dark))document.documentElement.style.setProperty(k,v);window.codexProxyPlugin.theme='dark';window.dispatchEvent(new Event('codex-proxy-themechange'))})
+  await page.emulateMedia({reducedMotion:'reduce'})
+  await page.setViewportSize({width:390,height:900})
+  const segment=page.getByRole('group',{name:'观测状态'})
+  await segment.getByRole('button',{name:/^未命中/}).click()
+  assert.equal(await list.locator('article').count(),1)
+  await list.locator('.row').click()
+  await list.locator('.details').getByText('已开启',{exact:true}).waitFor()
+  await list.getByText('top_p 由客户端指定，不参与判断。').waitFor()
+  assert.equal(await list.locator('.drawer').evaluate(el=>getComputedStyle(el).transitionDuration),'0s')
+  await page.screenshot({path:resolve(shots,'requests-dark.png'),animations:'disabled'})
+  await segment.getByRole('button',{name:/^其他/}).click()
+  assert.deepEqual(await list.locator('.result').allTextContents(),['旧观测','范围外'])
+  await segment.getByRole('button',{name:/^命中/}).click()
+  await page.getByLabel('筛选被动观测').fill('request-passive')
+  await list.locator('.row').click()
+  await page.getByRole('button',{name:'清除这条观测'}).click()
+  await page.getByRole('button',{name:'确认清除观测'}).click()
+  await page.getByText('没有找到匹配的记录。').waitFor()
+  await page.getByRole('button',{name:'清除筛选'}).click()
+  await page.getByRole('button',{name:'刷新观测'}).click()
+  await list.getByText('request-passive',{exact:true}).waitFor({state:'attached'})
+  await page.emulateMedia({reducedMotion:'no-preference'})
+  await page.setViewportSize({width:1440,height:1050})
+  await page.goto('http://plugin.test/?migration')
+  await page.getByRole('button',{name:'核对降智处理'}).click()
+  await page.getByText(/旧计划已改用全局检测参数。确认降智后自动移组当前关闭/).waitFor()
+  for (const width of [1440,390,320]) {
+    await page.setViewportSize({width,height:900})
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth))
+    await page.screenshot({path:resolve(shots,'migration-'+width+'.png'),animations:'disabled',fullPage:true})
+  }
+  await page.getByRole('button',{name:'已核对，保存后不再提示'}).click()
+  await page.getByRole('button',{name:'保存全部参数'}).click()
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.reviewScheduleActions===false)
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.autoMoveGroup),false)
+  await page.setViewportSize({width:1440,height:1050})
   await page.goto('http://plugin.test/?group-badges')
   const groupBadges=page.locator('tbody tr').first().locator('.tag-list .group-pill')
   await groupBadges.last().waitFor()
@@ -134,21 +342,28 @@ try {
   })
   await page.locator('.trigger-tile').filter({hasText:'累计触发 2 次'}).waitFor({timeout:2500})
   const triggerText=(await page.locator('.trigger-tile').innerText()).replace(/\s+/g,' ')
-  assert.match(triggerText,/监听中/);assert.match(triggerText,/503 429/);assert.match(triggerText,/最近检查 刚刚/)
-  assert.match(triggerText,/最近命中 user@example\.com · 503 · 3 分钟前/)
-  // Long accounts and codes shorten themselves; the time of the last hit stays readable at every width.
-  await page.evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{matchedAccount:'a-very-long-account-name+alias@example.com',matchedCode:'server_is_overloaded'});document.dispatchEvent(new Event('visibilitychange'))})
-  await page.locator('.last-hit').filter({hasText:'server_is_overloaded'}).waitFor({timeout:2500})
+  assert.match(triggerText,/监听中/);assert.match(triggerText,/503 429/);assert.match(triggerText,/最近触发 \d{2}:\d{2}/)
+  assert.doesNotMatch(triggerText,/最近检查/)
+  assert.match(triggerText,/user@example.com HTTP 503/)
+  await page.evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{passive:true,matchedCode:'WebSocket · top_p 命中'});document.dispatchEvent(new Event('visibilitychange'))})
+  await page.locator('.hit-field').filter({hasText:/^top_p$/}).waitFor({timeout:2500})
+  await page.locator('.trigger-tile').screenshot({path:resolve(shots,'trigger-passive.png'),animations:'disabled'})
+  await page.evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{passive:true,matchedAccount:'a-very-long-account-name+alias@example.com',matchedCode:'server_is_overloaded'});document.dispatchEvent(new Event('visibilitychange'))})
+  await page.waitForFunction(()=>document.querySelector('.last-hit')?.title.includes('server_is_overloaded'),undefined,{timeout:2500})
   for(const width of [1440,1100,390]) {
     await page.setViewportSize({width,height:1050})
-    assert.ok(await page.locator('.last-hit').evaluate(el=>{
-      const line=el.getBoundingClientRect(),time=el.lastElementChild.getBoundingClientRect(),code=el.querySelector('.hit-code').getBoundingClientRect()
-      return time.width>0 && time.right<=line.right+1 && code.width>=40 && line.height<=60
-    }),`last trigger hit is clipped at ${width}px`)
+    const hitBox=await page.locator('.last-hit').evaluate(el=>[el.scrollWidth,el.clientWidth,el.offsetHeight])
+    assert.ok(hitBox[0]<=hitBox[1]+1 && hitBox[2]<=32,`hit layout at ${width}: ${hitBox}`)
+    await page.locator('.trigger-tile').screenshot({path:resolve(shots,'trigger-'+width+'.png'),animations:'disabled'})
+    await page.locator('.last-hit').click()
+    const detail=page.getByRole('dialog',{name:'最近命中'})
+    await detail.getByText('a-very-long-account-name+alias@example.com',{exact:true}).waitFor()
+    await detail.getByText('server_is_overloaded',{exact:true}).waitFor()
+    await page.keyboard.press('Escape')
+    await detail.waitFor({state:'hidden'})
   }
   await page.setViewportSize({width:1440,height:1050})
-  await page.evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{matchedAccount:'user@example.com',matchedCode:503});document.dispatchEvent(new Event('visibilitychange'))})
-  await page.locator('.last-hit').filter({hasText:'user@example.com'}).waitFor({timeout:2500})
+  await page.evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{passive:false,matchedAccount:'user@example.com',matchedCode:503});document.dispatchEvent(new Event('visibilitychange'))})
   await page.evaluate(()=>{window.__fixture.bootstrap.errorTrigger.error='读取请求错误日志失败：模拟错误';document.dispatchEvent(new Event('visibilitychange'))})
   await page.locator('.trigger-tile .text-warning').filter({hasText:'读取请求错误日志失败：模拟错误'}).waitFor({timeout:2500})
   assert.match(await page.locator('.trigger-tile').getAttribute('class'),/\btone-warning\b/)
@@ -310,7 +525,8 @@ try {
     await page.keyboard.press('Escape')
     await page.getByRole('listbox').waitFor({state:'hidden'})
   }
-  const sections = {request:'检测请求',rules:'判定与复测',actions:'降智处理',trigger:'日志触发',schedule:'定时检测',bank:'指纹库',backup:'配置备份'}
+  assert.deepEqual(await page.locator('.section-nav .nav-group h3').allTextContents(),['检测进程','触发方式','插件管理'])
+  const sections = {request:'检测请求',rules:'降智检测',actions:'降智处理',manual:'手动触发',passive:'被动检测',trigger:'日志触发',schedule:'定时检测',bank:'指纹库',backup:'配置备份'}
   async function selectSection(key) {
     const nav=page.getByRole('navigation',{name:'参数分区'})
     await nav.getByRole('button',{name:sections[key],exact:true}).click()
@@ -321,35 +537,152 @@ try {
       el.getBoundingClientRect().top >= document.querySelector('.savebar').getBoundingClientRect().bottom,key),key)
   }
   await page.locator('section.request').waitFor()
+  assert.doesNotMatch(await page.locator('.settings').innerText(),/共用一个检测进程|发送探测请求所用/)
+  const cooldown=page.getByRole('spinbutton',{name:'检测冷却时间（分钟）',exact:true})
+  await cooldown.fill('5')
+  assert.equal(await page.getByRole('switch',{name:'手动检测前弹出确认窗口'}).count(),0)
+  await selectSection('manual')
+  assert.equal(await page.getByRole('switch',{name:'手动检测前弹出确认窗口'}).isChecked(),true)
+  await selectSection('passive')
+  assert.equal(await page.getByText('连续降智阈值').count(),0)
+  assert.doesNotMatch(await page.locator('section.passive').innerText(),/每项可多选|复测使用「检测请求」|分钟内只排队一次/)
+  assert.equal(await page.locator('.legacy-ws').count(),0)
+  const help=page.getByRole('button',{name:'使用说明',exact:true})
+  const guide=page.getByRole('dialog',{name:'被动检测使用说明',exact:true})
+  const enabled=page.getByRole('switch',{name:'启用被动检测',exact:true})
+  const savedBeforeGuide=await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/config').length)
+  for(const width of [1440,390]) {
+    await page.setViewportSize({width,height:780})
+    const [button,control]=await Promise.all([help.boundingBox(),enabled.boundingBox()])
+    assert.ok(button.x+button.width<=control.x && Math.abs(button.y-control.y)<16)
+    await help.click()
+    const matrix=guide.getByRole('table',{name:'默认降智检测矩阵'})
+    await matrix.waitFor()
+    await page.waitForTimeout(350)
+    assert.equal(await matrix.locator('tbody tr').count(),8)
+    assert.deepEqual(await matrix.locator('tbody tr').nth(6).locator('td').allTextContents(),['top_p 接近 0.98','复测','跳过'])
+    assert.ok(await guide.evaluate(el=>el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().bottom<=window.innerHeight+1))
+    await matrix.scrollIntoViewIfNeeded()
+    await page.screenshot({path:resolve(shots,'passive-help-'+width+'.png')})
+    if(width===390) await page.keyboard.press('Escape')
+    else await guide.getByRole('button',{name:'知道了'}).click()
+    await guide.waitFor({state:'hidden'})
+  }
+  await page.setViewportSize({width:1440,height:1050})
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/config').length),savedBeforeGuide)
+  assert.equal(await enabled.isChecked(),false)
+  await page.getByText('启用被动检测',{exact:true}).click()
+  await toggleOptions('被动检测订阅筛选',['plus','pro'])
+  await toggleOptions('被动检测分组筛选',['未分组','测试组'])
+  assert.equal(await page.getByLabel('HTTP top_p 1',{exact:true}).inputValue(),'0.98')
+  assert.equal(await page.getByLabel('WS top_p 3',{exact:true}).inputValue(),'')
+  await page.getByRole('button',{name:'添加模型',exact:true}).click()
+  await page.getByLabel('上游模型 5',{exact:true}).fill('custom-upstream')
+  await toggleOptions('HTTP 安全缓冲 5',['关闭时复测'])
+  await page.getByLabel('HTTP top_p 5',{exact:true}).fill('')
+  await page.getByLabel('WS top_p 5',{exact:true}).fill('0.93')
+  assert.equal(await list.count(),0)
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/passive').length),0)
+  for (const width of [1440,390]) {
+    await page.setViewportSize({width,height:900})
+    assert.ok(await page.locator('section.passive').evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    await page.screenshot({path:resolve(shots,'passive-'+width+'.png'),fullPage:true})
+  }
+  await page.setViewportSize({width:1440,height:1050})
   await selectSection('trigger')
+  assert.equal(await cooldown.count(),0)
   await toggleOptions('日志触发订阅筛选',['team','free'])
   await toggleOptions('日志触发分组筛选',['测试组','降智隔离组'])
-  await toggleOptions('检测前移入待测试分组',['测试组'])
-  await page.getByText('待测试分组将',{exact:false}).waitFor()
-  await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
+  assert.equal(await page.getByText('检测前移入待测试分组',{exact:true}).count(),0)
+  await selectSection('actions')
+  await page.getByText('检测前移入待测试分组',{exact:true}).click()
+  await toggleOptions('待测试分组',['测试组'])
+  await page.getByText(/移组成功后才发送请求/).waitFor()
+  await page.getByText('未降智时自动移回',{exact:true}).click()
   // The setting is a multi-select: drop the fixture's 测试组, which is also the pending group.
   await toggleOptions('正常分组',['测试组','正常组'])
+  const autoReturn=page.getByRole('radiogroup',{name:'自动移回目标'})
+  const manualReturn=page.getByRole('radiogroup',{name:'手动移回目标'})
+  await autoReturn.getByText('移回原分组',{exact:true}).click()
+  assert.ok(await manualReturn.getByRole('radio',{name:'移回正常分组'}).isChecked())
+  await manualReturn.getByText('移回原分组',{exact:true}).click()
+  await page.getByText(/按账户恢复原分组/).waitFor()
+  for(const width of [320,390,1440]) {
+    await page.setViewportSize({width,height:1050})
+    assert.ok(await page.locator('section.actions').evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+  }
+  await page.screenshot({path:resolve(shots,'actions.png'),fullPage:true,animations:'disabled'})
   await selectSection('schedule')
   await page.getByRole('button',{name:'编辑',exact:true}).click()
   await toggleOptions('定时订阅筛选',['plus','pro'])
   await toggleOptions('定时分组筛选',['未分组','测试组'])
   await selectSection('rules')
-  const method=page.getByRole('group',{name:'检查方法'})
-  const audio=method.getByRole('button',{name:'音频检测'})
-  const fingerprint=method.getByRole('button',{name:'指纹检测'})
-  assert.equal(await fingerprint.getAttribute('aria-pressed'),'true')
-  await audio.click()
-  assert.equal(await audio.getAttribute('aria-pressed'),'true')
-  assert.equal(await audio.evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(196, 41, 52)')
-  assert.equal(await page.getByText('降智判定规则',{exact:true}).count(),0)
-  assert.equal(await page.getByText('低置信度额外复测次数',{exact:true}).count(),0)
+  const method=page.getByRole('group',{name:'检测方法',exact:true})
+  const audio=method.getByRole('checkbox',{name:'音频检测'})
+  const fingerprint=method.getByRole('checkbox',{name:'指纹检测'})
+  const topP=method.getByRole('checkbox',{name:'top_p 检测',exact:true})
+  const fingerprintModel=page.getByRole('textbox',{name:'指纹检测模型',exact:true})
+  const toggleMethod=async control=>control.locator('..').click()
+  assert.ok(await fingerprint.isChecked() && await fingerprint.isDisabled())
+  await method.getByText(/10 ms 的 demo.wav/).waitFor()
+  await method.getByText(/上游返回 0.98 计为命中/).waitFor()
+  assert.equal(await method.getByText('gpt-6.3-astra',{exact:true}).count(),2)
+  const fingerSection=page.getByText('指纹检测参数',{exact:true})
+  const commonSection=page.getByText('通用设置',{exact:true})
+  assert.equal(await page.locator('.rule-fold[open]').count(),0)
+  await method.getByText(/10 ms 的 demo.wav/).click()
+  assert.ok(await audio.isChecked() && await fingerprint.isChecked())
+  await fingerprint.press('Space')
+  assert.equal(await fingerprint.isChecked(),false)
+  await fingerSection.click()
+  await commonSection.click()
+  await page.getByText('降智判定规则',{exact:true}).waitFor()
+  await page.getByText('低置信度额外复测次数',{exact:true}).waitFor()
+  await page.getByText('每轮挑战数',{exact:true}).waitFor()
   await page.getByText('连续确认轮数',{exact:true}).waitFor()
+  await page.getByRole('button',{name:'读取目录',exact:true}).click()
+  await toggleOptions('模型目录',['gpt-5.6-luna'])
+  assert.equal(await fingerprintModel.inputValue(),'gpt-5.6-luna')
+  await fingerprintModel.fill('my-fingerprint')
+  await method.getByText('my-fingerprint',{exact:true}).waitFor()
+  assert.equal(await method.getByText('gpt-6.3-astra',{exact:true}).count(),2)
+  assert.equal(await fingerprint.isChecked(),false)
   await page.screenshot({path:resolve(shots,'audio-settings.png'),fullPage:true})
+  await fingerSection.click()
+  assert.equal(await fingerprintModel.isVisible(),false)
+  assert.ok(await page.getByText('连续确认轮数',{exact:true}).isVisible())
+  await commonSection.click()
+  assert.equal(await page.locator('.rule-fold[open]').count(),0)
   await selectSection('request')
-  await page.getByText('gpt-6.3-astra',{exact:true}).waitFor()
-  assert.equal(await page.getByText('每轮挑战数',{exact:true}).count(),0)
-  await selectSection('rules')
-  await fingerprint.click()
+  assert.equal(await cooldown.inputValue(),'5')
+  assert.equal(await fingerprintModel.count(),0)
+  await page.getByRole('button',{name:'设置指纹模型',exact:true}).click()
+  assert.ok(await fingerprintModel.evaluate(el=>document.activeElement===el))
+  assert.equal(await fingerprintModel.inputValue(),'my-fingerprint')
+  await commonSection.click()
+  await topP.locator('../..').click({position:{x:6,y:6}})
+  assert.ok(await topP.isChecked())
+  await toggleMethod(audio)
+  assert.ok(await topP.isChecked() && await topP.isDisabled())
+  await toggleOptions('确认降智前的复检方法',['指纹检测'])
+  assert.equal(await fingerprint.isChecked(),false)
+  await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.detectionMethod==='top_p')
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.passive.enabled),true)
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.confirmationMethod),'fingerprint')
+  assert.equal(await fingerprintModel.inputValue(),'my-fingerprint')
+  assert.equal(await fingerprint.isChecked(),false)
+  await method.getByText('复检',{exact:true}).waitFor()
+  for(const width of [1440,390,320]) {
+    await page.setViewportSize({width,height:840})
+    assert.ok(await method.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth))
+    await page.locator('.detection-method-field').screenshot({path:resolve(shots,'top-p-'+width+'.png')})
+  }
+  await page.setViewportSize({width:1440,height:1050})
+  await toggleOptions('确认降智前的复检方法',['不要求额外复检'])
+  await toggleMethod(fingerprint)
+  await toggleMethod(topP)
   for(const [label,value] of [['低置信度复测阈值（%）','20'],['降智判定阈值（%）','90'],['连续确认轮数','1'],['低置信度额外复测次数','1'],['失败后重试（次）','4'],['复测与失败重试间隔（秒）','10']]) {
     assert.equal(await page.getByRole('spinbutton',{name:new RegExp('^'+label.replace(/[()%]/g,'\\$&'))}).inputValue(),value)
   }
@@ -376,21 +709,31 @@ try {
   await page.getByRole('option',{name:'停止该账户调度',exact:true}).click()
   await selectSection('request')
   await timeout.fill('3600')
-  await page.getByRole('textbox',{name:'请求模型',exact:true}).fill('custom-request-model')
+  await selectSection('rules')
+  await fingerprintModel.fill('custom-request-model')
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.getByText('参数已保存。',{exact:true}).waitFor()
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestModel),'custom-request-model')
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.timeoutSeconds),3600)
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.failureRetries),99)
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestRejectedAction),'disable')
+  const passive=await page.evaluate(()=>window.__fixture.bootstrap.config.passive)
+  assert.equal(passive.enabled,true)
+  assert.deepEqual(passive.plans,['plus','pro'])
+  assert.deepEqual(passive.groups,['__ungrouped__','group-test'])
+  assert.deepEqual(passive.rules[4],{model:'custom-upstream',safety:'disabled',httpTopP:null,wsTopP:0.93})
+  assert.equal(await page.evaluate(()=>'triggerWs' in window.__fixture.bootstrap.config),false)
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPlans),['team','free'])
-  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerAutoRestore),true)
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.autoRestore),true)
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.restoreOriginal),true)
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.manualRestoreOriginal),true)
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.normalGroupIds),['group-normal'])
-  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerPendingGroupId),'group-test')
+  assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.pendingGroupId),'group-test')
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.triggerGroups),['group-test','group-degraded'])
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.groups),['__ungrouped__','group-test'])
   assert.deepEqual(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.plans),['plus','pro'])
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.schedules[0].schedule.filter.plan),'')
+  await selectSection('request')
   await timeout.fill('0')
   await selectSection('rules')
   await failureRetries.fill('0')
@@ -405,7 +748,8 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.autoMoveGroup),true)
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.targetGroupId),'group-degraded')
   // Download saved values even while the form has unsaved edits.
-  await page.getByRole('textbox',{name:'请求模型',exact:true}).fill('unsaved-model')
+  await selectSection('rules')
+  await fingerprintModel.fill('unsaved-model')
   await selectSection('backup')
   const [download]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'导出配置',exact:true}).click()])
   assert.equal(download.suggestedFilename(),'modeltrace-health-config.json')
@@ -428,8 +772,8 @@ try {
   backup.config.requestModel='restored-model';backup.config.confirmationRounds=3
   await page.getByLabel('配置文件',{exact:true}).setInputFiles({name:'backup.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(backup))})
   await page.getByText('配置已载入表单，请核对计量 Key、目标分组和定时范围，再保存。',{exact:true}).waitFor()
-  await selectSection('request')
-  assert.equal(await page.getByRole('textbox',{name:'请求模型',exact:true}).inputValue(),'restored-model')
+  await selectSection('rules')
+  assert.equal(await fingerprintModel.inputValue(),'restored-model')
   assert.equal(await page.evaluate(()=>window.__fixture.bootstrap.config.requestModel),'custom-request-model')
   assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/config').length),saveCalls)
   await selectSection('schedule')
@@ -447,6 +791,7 @@ try {
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.requestModel==='restored-model')
   const restored=await page.evaluate(()=>window.__fixture.bootstrap.config)
+  assert.equal(restored.triggerCooldownMinutes,5)
   assert.equal(restored.schedules[0].schedule.filter.group,'')
   assert.deepEqual(restored.schedules[0].schedule.filter.groups,[])
   assert.deepEqual(restored.triggerGroups,[])
@@ -455,29 +800,37 @@ try {
   await page.getByRole('button',{name:'复制',exact:true}).click()
   await page.getByRole('textbox',{name:'计划名称'}).fill('隔离组复测')
   await page.getByLabel('优先级',{exact:true}).fill('10')
-  await page.locator('.plan-tab').filter({hasText:'判定与复测'}).click()
+  assert.equal(await page.locator('.plan-tab').count(),0)
+  assert.equal(await page.getByText('未降智时自动移回',{exact:true}).count(),0)
+  await selectSection('rules')
 
-  await page.getByRole('button',{name:'音频检测',exact:true}).click()
-  await page.locator('.plan-tab').filter({hasText:'账户处理'}).click()
-  await page.getByText('未降智时自动移回正常分组',{exact:true}).click()
-  // The copied plan already carries 正常组; toggling it here would clear it.
+  await toggleMethod(audio)
+  await toggleMethod(topP)
+  await page.getByRole('button',{name:'上移音频检测',exact:true}).click()
+  await page.getByRole('button',{name:'上移top_p 检测',exact:true}).click()
+  await toggleOptions('确认降智前的复检方法',['top_p 检测'])
+  await selectSection('schedule')
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.schedules?.length===2)
   const plans=await page.evaluate(()=>window.__fixture.bootstrap.config.schedules)
   assert.notEqual(plans[0].id,plans[1].id)
-  assert.equal(plans[1].autoRestore,true)
-  assert.equal(plans[1].detection.detectionMethod,'audio')
-  assert.deepEqual(plans[1].detection.normalGroupIds,['group-normal'])
+  assert.ok(plans.every(p=>!('autoRestore' in p)))
+  assert.ok(plans.every(p=>!('detection' in p)))
+  const shared=await page.evaluate(()=>window.__fixture.bootstrap.config)
+  assert.deepEqual(shared.detectionMethods,['audio','top_p','fingerprint'])
+  assert.equal(shared.confirmationMethod,'top_p')
+  assert.deepEqual(shared.normalGroupIds,['group-normal'])
+  assert.equal(await page.locator('.plan-card').filter({hasText:'音频检测 → top_p 检测 → 指纹检测'}).count(),2)
   assert.equal(plans[1].priority,10)
   assert.equal(plans[1].schedule.enabled,false)
   const copy=page.getByRole('article',{name:'隔离组复测'})
-  await page.screenshot({path:resolve(shots,'schedules.png')})
+  await page.getByText('参数已保存。',{exact:true}).waitFor({state:'hidden'})
+  await page.screenshot({path:resolve(shots,'schedules.png'),animations:'disabled'})
   await page.setViewportSize({width:390,height:844})
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth))
   await page.getByRole('button',{name:'新建计划'}).click()
   await page.getByRole('textbox',{name:'计划名称'}).fill('新建移动端计划')
-  await page.locator('.plan-tab').filter({hasText:'检测请求'}).click()
-  await page.getByRole('button',{name:'从全局复制检测参数'}).click()
+  assert.equal(await page.getByRole('button',{name:'从全局复制检测参数'}).count(),0)
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth))
   await page.getByRole('button',{name:'返回计划列表'}).click()
   const mobilePlan=page.getByRole('article',{name:'新建移动端计划'})
@@ -495,8 +848,6 @@ try {
   await page.getByLabel('配置文件',{exact:true}).setInputFiles({name:'bad.json',mimeType:'application/json',buffer:Buffer.from('{bad')})
   await page.getByRole('alert').waitFor()
   await page.getByRole('button',{name:'关闭错误提示',exact:true}).click()
-  await selectSection('request')
-  await page.getByRole('button',{name:'读取',exact:true}).click()
   await selectSection('bank')
   await page.getByRole('button',{name:'检查更新',exact:true}).click()
   await page.getByRole('button',{name:'下载并应用',exact:true}).click()
@@ -538,6 +889,7 @@ try {
   await page.evaluate(()=>{
     const r=window.__fixture.report
     r.config={...window.__fixture.originalReport.config,detectionMethod:'audio',requestModel:'gpt-6.3-astra'}
+    r.rounds[0].method='audio'
     r.rounds[0].audio='too_short'
     r.attempts=[{requestId:'req-audio',at:Date.now(),error:null,diagnostics:{audio:'too_short',kind:'audio',receivedBytes:161,elapsedMs:200}}]
   })
@@ -545,7 +897,34 @@ try {
   await reportDialog.getByText('音频检测依据',{exact:true}).waitFor()
   await reportDialog.getByText('配置快照与版本',{exact:true}).click()
   assert.match(await reportDialog.innerText(),/audio_too_short/)
+  assert.match(await reportDialog.innerText(),/demo.wav · 10 ms/)
   assert.doesNotMatch(await reportDialog.innerText(),/旧版检测记录|模型排名|置信度|模型概率/)
+  await page.keyboard.press('Escape')
+  await page.evaluate(()=>{
+    const r=window.__fixture.report
+    r.verdict=r.rounds[0].verdict='degraded'
+    r.rounds[0].audio='not_detected'
+    r.attempts[0].diagnostics={method:'audio',audio:'not_detected',kind:'audio',topP:0.98,
+      outputBytes:4,receivedBytes:8806,elapsedMs:1200,budgetMs:60000}
+  })
+  await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportDialog.getByText('音频检测依据',{exact:true}).waitFor()
+  assert.match(await reportDialog.innerText(),/模型回复 NONE，未识别到音频附件/)
+  await reportDialog.getByText('请求记录（1）',{exact:true}).click()
+  assert.match(await reportDialog.innerText(),/正文 4 B · 流数据 8\.6 KB/)
+  await page.keyboard.press('Escape')
+  await page.evaluate(()=>{
+    const f=window.__fixture
+    const r=f.report
+    r.attempts=f.originalReport.attempts
+    r.verdict=f.originalReport.verdict
+    r.config={...f.originalReport.config,detectionMethod:'top_p',detectionMethods:['top_p','audio'],confirmationMethod:'audio',requestModel:'gpt-6.3-astra'}
+    r.rounds=[{...r.rounds[0],method:'top_p',audio:undefined,topP:0.98,verdict:'degraded'}]
+    r.methodResults=[{method:'top_p',confirmation:false,verdict:'degraded',message:'命中降智信号'}]
+  })
+  await page.getByRole('button',{name:'报告',exact:true}).first().click()
+  await reportDialog.getByText('top_p = 0.98',{exact:true}).waitFor()
+  await reportDialog.getByText('命中降智信号',{exact:true}).waitFor()
   await page.keyboard.press('Escape')
   await page.evaluate(()=>{window.__fixture.report=window.__fixture.originalReport})
   await page.evaluate(()=>{const r=window.__fixture.report;r.source='manual';delete r.trigger})
@@ -685,15 +1064,20 @@ try {
     f.bootstrap.jobs.find(j=>j.source==='schedule').status='running'
     f.revision++;document.dispatchEvent(new Event('visibilitychange'))
   })
-  await page.waitForFunction(()=>[...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='检测' && !b.disabled),undefined,{timeout:2500})
-  assert.equal(await page.getByRole('button',{name:'检测',exact:true}).isEnabled(),true)
-  await page.getByLabel('选择 user@example.com',{exact:true}).locator('..').click()
-  await page.getByRole('button',{name:'检测所选（1）'}).click()
-  await page.getByRole('button',{name:'加入检测队列',exact:true}).click()
-  await page.getByText('检测任务已保存，已请求立即执行。').waitFor()
+  await page.getByRole('button',{name:'停止自动队列',exact:true}).waitFor()
+  assert.equal(await page.getByRole('button',{name:'检测',exact:true}).isDisabled(),true)
   await page.getByRole('button',{name:'停止自动队列',exact:true}).click()
   assert.deepEqual(await page.evaluate(()=>JSON.parse(window.__calls.filter(c=>c.path==='api/cancel').at(-1).body)),{source:'schedule'})
   assert.equal(await page.getByRole('button',{name:'停止日志触发队列',exact:true}).count(),0)
+  await page.evaluate(()=>{
+    const f=window.__fixture
+    f.bootstrap.jobs.unshift({...f.bootstrap.jobs[0],id:'passive-ui',source:'passive',status:'queued',createdAt:Date.now()})
+    f.revision++;document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await page.locator('.detection-source').filter({hasText:/^被动触发$/}).waitFor({timeout:2500})
+  await page.getByRole('button',{name:'停止被动触发队列',exact:true}).click()
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(window.__calls.filter(c=>c.path==='api/cancel').at(-1).body)),{source:'passive'})
+  await page.evaluate(()=>window.__fixture.bootstrap.jobs.shift())
   await page.evaluate(()=>{
     const f=window.__fixture,j={...f.bootstrap.jobs.find(j=>j.source==='manual')}
     delete j.progress
@@ -860,6 +1244,37 @@ try {
   await page.getByText('已将 2 个账户移入「测试组」。',{exact:true}).waitFor()
   assert.deepEqual((await moveCalls()).at(-1),['api/move-normal',{accountIds:['acct-12','acct-13'],targetGroupIds:['group-test']}])
   assert.equal(await page.evaluate(()=>window.__fixture.accounts[0].enabled),false)
+  // The same confirmation works for one account and heterogeneous selections.
+  await page.goto('http://plugin.test/?original')
+  await batchButton('移回原分组').first().waitFor()
+  assert.equal(await batchButton('移回正常').count(),0)
+  await batchButton('移回原分组').nth(4).click()
+  await page.getByRole('alert').filter({hasText:'无历史原分组信息'}).waitFor()
+  assert.deepEqual(await moveCalls(),[])
+  await batchButton('关闭错误提示').click()
+  await batchButton('移回原分组').first().click()
+  const originalDialog=page.getByRole('dialog',{name:'确认移回原分组'})
+  await originalDialog.getByText('测试组、正常组',{exact:true}).waitFor()
+  await originalDialog.getByRole('button',{name:'确认移组'}).click()
+  await page.getByText(/已将 1 个账户移回/).waitFor()
+  await selectAccount(2)
+  await selectAccount(3)
+  await selectAccount(4)
+  await page.setViewportSize({width:320,height:812})
+  await checkMobileWidth()
+  await batchButton('全部移回原分组').click()
+  await batchDialog.getByText('未分组',{exact:true}).waitFor()
+  await batchDialog.getByText('测试组、正常组',{exact:true}).waitFor()
+  await batchDialog.getByText(/另有 1 个账户无历史原分组信息/).waitFor()
+  await batchButton('确认移组').click()
+  await page.getByText(/已将 2 个账户移回各自的原分组，跳过 1 个/).waitFor()
+  assert.deepEqual(await moveCalls(),[
+    ['api/move-original',{accountIds:['acct-0'],targetGroupIds:['group-test','group-normal']}],
+    ['api/move-original',{accountIds:['acct-2'],targetGroupIds:[]}],
+    ['api/move-original',{accountIds:['acct-3'],targetGroupIds:['group-test','group-normal']}],
+  ])
+  await page.getByRole('alert').filter({hasText:'无历史原分组信息'}).waitFor()
+  await page.setViewportSize({width:1440,height:1050})
   // Reproduce RS isolation: opaque origin, scripts allowed, downloads forbidden.
   await page.goto('http://plugin.test/host.html')
   const frame=page.frameLocator('iframe')
@@ -879,31 +1294,69 @@ try {
     await page.goto('http://plugin.test/tall-host.html')
     const tall=page.frameLocator('iframe'),host=page.locator('main'),scrollTop=()=>host.evaluate(n=>n.scrollTop)
     const dialog=tall.getByRole('dialog',{name:'开始账户检测',exact:true})
-    const assertCentred=async()=>{
+    const assertCentred=async(target=dialog)=>{
       await page.waitForTimeout(700)
-      const box=await dialog.boundingBox(),middle=80+(viewport.height-80)/2
+      const box=await target.boundingBox(),middle=80+(viewport.height-80)/2
       assert(box.y>=80&&box.y+box.height<=viewport.height,`dialog off screen: ${JSON.stringify(box)}`)
       assert(Math.abs(box.y+box.height/2-middle)<=2,`dialog not centred: ${JSON.stringify(box)}`)
     }
     const detect=tall.getByRole('button',{name:'检测',exact:true}).and(tall.locator(':enabled'))
     await detect.first().waitFor()
+    await tall.locator('body').evaluate(()=>{Object.assign(window.__fixture.bootstrap.errorTrigger,{enabled:true,passive:true,matchedAt:Date.now(),matchedAccount:'test@example.com',matchedCode:'WebSocket · top_p 命中'});document.dispatchEvent(new Event('visibilitychange'))})
+    // Playwright's locator.click retries can scroll the host before pointerdown.
+    // Let the page transition settle and send a real click at the visible control.
+    const clickVisible=async button=>{
+      const box=await button.boundingBox()
+      const x=box.x+box.width/2,y=box.y+box.height/2
+      assert(x>0&&x<viewport.width&&y>80&&y<viewport.height,JSON.stringify(box))
+      await page.mouse.click(x,y)
+    }
+    const checkDialog=async(button,name)=>{
+      await button.scrollIntoViewIfNeeded()
+      const before=await scrollTop()
+      await clickVisible(button)
+      const panel=tall.getByRole('dialog',{name,exact:true})
+      await panel.waitFor()
+      await assertCentred(panel)
+      assert.equal(await scrollTop(),before,name)
+      await page.keyboard.press('Escape')
+      await panel.waitFor({state:'hidden'})
+      assert.equal(await scrollTop(),before,name)
+    }
+    await tall.locator('.last-hit').waitFor()
+    await checkDialog(tall.locator('.last-hit'),'最近命中')
+    const control=name=>tall.getByRole('button',{name,exact:true})
+    await tall.getByLabel('选择 account-0@example.com',{exact:true}).locator('..').click()
+    await tall.getByLabel('选择 account-12@example.com',{exact:true}).locator('..').click()
+    await checkDialog(control('全部移入降智'),'确认批量移组')
+    await control('检测历史').click()
+    await checkDialog(control('报告').first(),'检测报告')
+    await tall.getByLabel(/^全选筛选结果/).locator('..').click()
+    await checkDialog(tall.getByRole('button',{name:/^删除所选/}),'删除检测历史')
+    await control('参数配置').click()
+    await control('被动检测').click()
+    await checkDialog(control('使用说明'),'被动检测使用说明')
+    await control('账户检测').click()
     for(const button of [detect.first(),detect.last()]) {
       await button.scrollIntoViewIfNeeded()
       const before=await scrollTop()
-      await button.click()
+      await clickVisible(button)
       await dialog.waitFor()
       await assertCentred()
       assert.equal(await scrollTop(),before)
       await host.evaluate(n=>{n.scrollTop+=400})
       await assertCentred()
+      const onClose=await scrollTop()
       await dialog.getByRole('button',{name:'取消',exact:true}).click()
       await dialog.waitFor({state:'hidden'})
+      await page.waitForTimeout(200)
+      assert.equal(await scrollTop(),onClose,'return focus must not scroll the host')
     }
     // Muting the dialog points to the setting, submits directly, and can be undone in settings.
     await detect.last().scrollIntoViewIfNeeded()
     await detect.last().click()
     await dialog.getByRole('button',{name:'不再弹出',exact:true}).click()
-    await dialog.getByText(/参数配置 → 检测请求/).waitFor()
+    await dialog.getByText(/参数配置 → 触发方式 → 手动触发/).waitFor()
     await assertCentred()
     const buttons=await Promise.all(['不再弹出','恢复弹出','取消'].map(name=>dialog.getByRole('button',{name,exact:true}).boundingBox({timeout:500}).catch(()=>null)))
     assert(buttons[0]===null&&buttons[1].x<buttons[2].x)
@@ -920,6 +1373,7 @@ try {
     assert(Math.abs(toastBox.x+toastBox.width/2-viewport.width/2)<=2,`toast not centred: ${JSON.stringify(toastBox)}`)
     await host.evaluate(n=>{n.scrollTop=0})
     await tall.getByRole('button',{name:'参数配置',exact:true}).click()
+    await tall.getByRole('button',{name:'手动触发',exact:true}).click()
     const confirmSwitch=tall.getByRole('switch',{name:'手动检测前弹出确认窗口'})
     assert.equal(await confirmSwitch.isChecked(),false)
     await confirmSwitch.locator('..').click()
@@ -933,5 +1387,5 @@ try {
   await assertNoUsage()
   assert.deepEqual(errors,[])
   for(const path of ['api/submit','api/models','api/config','api/banks/check','api/banks/apply','api/banks/rollback','api/report','api/config/preview','api/retry-group'])assert(paths.includes(path),path)
-  console.log(JSON.stringify({ui:'passed',checks:['settings section navigation and mobile table reflow','immediate dispatch and single-flight retry on unchanged progress','three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','dialogs centred on screen in a full-height host iframe','muted detection confirmation and its setting','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
+  console.log(JSON.stringify({ui:'passed',checks:['request observations, filtering, signal details, reset and reduced motion','last hit and focus restoration in a scrolled iframe','passive guide matrix, mobile layout and keyboard dismissal','settings section navigation and mobile table reflow','immediate dispatch and single-flight retry on unchanged progress','three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit blocked during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','dialogs centred on screen in a full-height host iframe','muted detection confirmation and its setting','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
 } finally {await browser.close()}
