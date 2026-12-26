@@ -11,7 +11,7 @@
 
 [![Release](https://img.shields.io/github/v/release/chuanshuojibi/cpr-jzjc)](https://github.com/chuanshuojibi/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CPR 3.69](https://img.shields.io/badge/CPR-3.69-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.69.0-rc.1)
+[![CPR 3.70](https://img.shields.io/badge/CPR-3.70-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.70.0-rc.2)
 
 在 **Codex Proxy RS（CPR）** 管理页面中，批量检测账户的模型输出、查看指纹匹配结果，并按自定义规则执行复测、定时检查和账户处理。项目支持 [lm-detector](https://github.com/Ikaleio/lm-detector) 数字指纹检测和音频输入能力检测。
 
@@ -50,8 +50,8 @@
 
 | 项目 | 当前发布版本要求 |
 | --- | --- |
-| 插件版本 | **2.6.6** |
-| CPR 宿主 | `>=3.69.0-rc.0, <3.70.0`，SDK 提交见 `backend/Cargo.toml` |
+| 插件版本 | **2.6.7** |
+| CPR 宿主 | `>=3.70.0-rc.0, <3.71.0`，SDK 提交见 `backend/Cargo.toml` |
 | 平台 | **Linux x86_64 或 ARM64，glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
 | 评分内核 | lm-detector Rust 原生实现，内置参考库与检测器，无需 Python 或额外服务 |
@@ -74,7 +74,7 @@
 
 ### 更新现有实例
 
-**[2.6.6 变更说明](docs/releases/v2.6.6.md)** · 优化历史清理，新增进程资源采样。使用 3.68 的站点请保留 v2.6.4。
+**[2.6.7 变更说明](docs/releases/v2.6.7.md)** · 适配 CPR 3.70 系列（`v3.70.0-rc.2`）。使用 3.69 的站点请保留 v2.6.6，使用 3.68 的站点请保留 v2.6.4。
 
 **[2.6.4 变更说明](docs/releases/v2.6.4.md)** · 支持运维中心读取检测摘要，改善队列和分组提示。
 
