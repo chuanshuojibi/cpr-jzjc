@@ -551,8 +551,15 @@ impl Manager {
         allow_disabled: bool,
     ) -> Result<Vec<String>, PluginFault> {
         let rows = host::accounts(host).await?;
-        self.submit_from(host, ids, request, Trigger::Manual(busy_on_arrival), &rows, allow_disabled)
-            .await
+        self.submit_from(
+            host,
+            ids,
+            request,
+            Trigger::Manual(busy_on_arrival),
+            &rows,
+            allow_disabled,
+        )
+        .await
     }
     #[allow(clippy::too_many_arguments)]
     async fn submit_from(

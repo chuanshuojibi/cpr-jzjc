@@ -168,7 +168,14 @@ impl Manager {
         }
         if !ids.is_empty() {
             match self
-                .submit_from(host, ids.clone(), request, Trigger::Schedule(p), rows, false)
+                .submit_from(
+                    host,
+                    ids.clone(),
+                    request,
+                    Trigger::Schedule(p),
+                    rows,
+                    false,
+                )
                 .await
             {
                 Ok(jobs) => {

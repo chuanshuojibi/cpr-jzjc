@@ -326,7 +326,9 @@ async fn handle_locked(
             let id = body["requestId"]
                 .as_str()
                 .ok_or_else(|| host::fault("缺少提交ID"))?;
-            Ok(json!({"submitted":m.submit(h,ids,id,busy_on_arrival,body["allowDisabled"].as_bool().unwrap_or(false)).await?}))
+            Ok(
+                json!({"submitted":m.submit(h,ids,id,busy_on_arrival,body["allowDisabled"].as_bool().unwrap_or(false)).await?}),
+            )
         }
         ("POST", "api/cancel") => {
             m.cancel(h, body["id"].as_str(), cancel_source(&body)?)
