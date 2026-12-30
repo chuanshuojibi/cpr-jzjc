@@ -69,20 +69,22 @@ def release_stuck(current_version):
 
 
 def parse_ver(text):
-    # Tolerate prerelease suffixes in ranges, e.g. "3.66.0-rc.0" -> (3, 66, 0).
-    # releases/latest only returns stable host releases, so comparing the
-    # numeric base is enough: 3.66.0 satisfies ">=3.66.0-rc.0, <=3.66.0".
-    base = text.strip().lstrip("v").split("-")[0]
-    return tuple(int(p) for p in base.split("."))
+    base, _, pre = text.strip().lstrip("v").split("+")[0].partition("-")
+    # Numeric prerelease identifiers precede text. Stable sorts last.
+    identifiers = tuple((0, int(x)) if x.isdigit() else (1, x) for x in pre.split("."))
+    return (*map(int, base.split(".")), not pre, identifiers)
 
 
 def satisfies(version, range_expr):
+    # Rust semver admits prereleases only for an explicitly named core.
+    eligible = version[3]
     for part in range_expr.split(","):
         part = part.strip()
         if not part:
             continue
         m = re.match(r"(>=|<=|>|<|=)?\s*(.+)", part)
         op, target = m.group(1) or "=", parse_ver(m.group(2))
+        eligible |= not target[3] and version[:3] == target[:3]
         if op == ">=" and not version >= target:
             return False
         if op == "<=" and not version <= target:
@@ -93,7 +95,7 @@ def satisfies(version, range_expr):
             return False
         if op == "=" and not version == target:
             return False
-    return True
+    return eligible
 
 
 def resolve_tag_commit(tag):
@@ -132,7 +134,7 @@ def write_release_notes(new_version, upstream_version, new_range, sha, dry_run):
         return
     body = f"""# v{new_version} 账号降智检测适配 CPR {upstream_version}
 
-本版由 fork 自动更新流程生成：跟随上游 Victor-Tau/cpr-jzjc，并适配宿主 codex-proxy-rs {upstream_version}。检测逻辑与上游一致，仅更新宿主兼容范围与 SDK 固定版本。
+本版由 fork 自动更新流程生成：跟随上游 Victor-Tau/cpr-jzjc，并适配宿主 codex-proxy-rs {upstream_version}。保留本分支的运维摘要与重登通知。
 
 ## 宿主兼容性
 
@@ -182,7 +184,7 @@ def upstream_plugin_version():
         data = api("/repos/Victor-Tau/cpr-jzjc/contents/plugin.json")
         import base64
         manifest = json.loads(base64.b64decode(data["content"]))
-        return parse_ver(manifest["version"])
+        return parse_ver(manifest["version"])[:3]
     except Exception:
         return None
 
@@ -225,7 +227,14 @@ def main():
 
     sha = resolve_tag_commit(tag)
     major, minor = upstream[0], upstream[1]
-    new_range = f">={major}.{minor}.0-rc.0, <{major}.{minor + 1}.0"
+    if satisfies(upstream, current_range):
+        new_range = current_range
+    else:
+        floor = ".".join(map(str, upstream[:3]))
+        suffix = "" if upstream[3] else "-rc.0"
+        new_range = f">={floor}{suffix}, <{major}.{minor + 1}.0"
+    if not satisfies(upstream, new_range):
+        raise ValueError(f"{new_range} excludes {upstream_version}")
     parts = [int(p) for p in current_version.split(".")]
     parts[-1] += 1
     # Never bump onto a version upstream already released: the next

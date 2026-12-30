@@ -249,6 +249,8 @@ pub struct DetectionConfig {
     pub target_group_id: String,
     #[serde(default = "default_max_concurrency")]
     pub max_concurrency: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive_concurrency: bool,
     /// lm-detector challenges per round (1–3). Three valid replies give a calibrated confidence; fewer give a
     /// ranking only.
     #[serde(default = "default_challenges_per_round")]
@@ -303,6 +305,7 @@ impl Default for DetectionConfig {
             reauth_plugin_id: default_reauth_plugin_id(),
             target_group_id: String::new(),
             max_concurrency: 4,
+            adaptive_concurrency: false,
             challenges_per_round: default_challenges_per_round(),
         }
     }
@@ -775,6 +778,8 @@ pub struct Account {
     pub plan_type: Option<String>,
     pub groups: Vec<Group>,
     pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_duty: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Group {
@@ -782,6 +787,12 @@ pub struct Group {
     pub name: String,
 }
 impl Account {
+    pub fn schedule_blocked(&self) -> bool {
+        matches!(
+            self.schedule_duty.as_deref(),
+            Some("offDuty" | "quotaReached")
+        )
+    }
     pub fn matches_scope(&self, plans: &[String], groups: &[String]) -> bool {
         let plan = self
             .plan_type
@@ -1576,6 +1587,7 @@ pub(crate) mod tests {
             plan_type: Some("pro".into()),
             groups: vec![],
             supported: true,
+            schedule_duty: None,
         };
         let mut f = Filter::default();
         assert!(account.matches(&f));

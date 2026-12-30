@@ -141,10 +141,13 @@ pub async fn admin(
     // CPR 超时可能只返回 408，先保留状态码，避免空响应被误报为格式错误
     if !(200..300).contains(&r.status) {
         let _ = r.body.close().await;
-        return Err(fault(match r.status {
-            408 | 504 => format!("宿主管理接口超时（HTTP {}）", r.status),
-            _ => format!("宿主管理接口失败（HTTP {}）", r.status),
-        }));
+        if matches!(r.status, 408 | 504) {
+            return Err(PluginFault::new(
+                ErrorCode::Timeout,
+                format!("宿主管理接口超时（HTTP {}）", r.status),
+            ));
+        }
+        return Err(fault(format!("宿主管理接口失败（HTTP {}）", r.status)));
     }
     let mut bytes = vec![];
     while let Some(frame) = r.body.read().await? {
@@ -166,47 +169,66 @@ pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
     let mut result = vec![];
     let mut seen = BTreeSet::new();
     for page in 1..=1000 {
-        let data = admin(
-            host,
-            "GET",
-            &format!("/api/admin/accounts?page={page}&pageSize=100"),
-            None,
-        )
-        .await?;
-        let items = data["items"]
-            .as_array()
-            .ok_or_else(|| fault("账户列表缺少items"))?;
-        for a in items {
-            let id = a["id"]
-                .as_str()
-                .ok_or_else(|| fault("账户ID无效"))?
-                .to_string();
-            if !seen.insert(id.clone()) {
+        let (rows, last) = account_page(host, page, 100).await?;
+        for row in rows {
+            if !seen.insert(row.id.clone()) {
                 return Err(fault("宿主账户分页重复"));
             }
-            result.push(Account {
-                id,
-                name: a["name"].as_str().unwrap_or_default().into(),
-                email: a["email"].as_str().map(str::to_string),
-                provider: a["provider"].as_str().unwrap_or_default().into(),
-                enabled: a["enabled"].as_bool().unwrap_or(false),
-                status: a["status"].as_str().unwrap_or("unknown").into(),
-                plan_type: a["planType"].as_str().map(|s| s.trim().to_lowercase()),
-                // Missing/malformed memberships cannot safely be recorded as ungrouped.
-                groups: serde_json::from_value(a["groups"].clone())
-                    .map_err(|_| fault("账户分组信息缺失或格式错误"))?,
-                supported: a["provider"] == "openai",
-            });
+            result.push(row);
         }
-        if items.len() < 100
-            || data["total"]
-                .as_u64()
-                .is_some_and(|total| result.len() as u64 >= total)
-        {
+        if last {
             return Ok(result);
         }
     }
     Err(fault("账户数量超过100000"))
+}
+
+pub async fn account_page(
+    host: &HostClient,
+    page: usize,
+    size: usize,
+) -> Result<(Vec<Account>, bool), PluginFault> {
+    let mut result = vec![];
+    let mut seen = BTreeSet::new();
+    let data = admin(
+        host,
+        "GET",
+        &format!("/api/admin/accounts?page={page}&pageSize={size}"),
+        None,
+    )
+    .await?;
+    let items = data["items"]
+        .as_array()
+        .ok_or_else(|| fault("账户列表缺少items"))?;
+    for a in items {
+        let id = a["id"]
+            .as_str()
+            .ok_or_else(|| fault("账户ID无效"))?
+            .to_string();
+        if !seen.insert(id.clone()) {
+            return Err(fault("宿主账户分页重复"));
+        }
+        result.push(Account {
+            id,
+            name: a["name"].as_str().unwrap_or_default().into(),
+            email: a["email"].as_str().map(str::to_string),
+            provider: a["provider"].as_str().unwrap_or_default().into(),
+            enabled: a["enabled"].as_bool().unwrap_or(false),
+            status: a["status"].as_str().unwrap_or("unknown").into(),
+            plan_type: a["planType"].as_str().map(|s| s.trim().to_lowercase()),
+            // Missing/malformed memberships cannot safely be recorded as ungrouped.
+            groups: serde_json::from_value(a["groups"].clone())
+                .map_err(|_| fault("账户分组信息缺失或格式错误"))?,
+            supported: a["provider"] == "openai",
+            schedule_duty: a["scheduleDuty"].as_str().map(str::to_owned),
+        });
+    }
+    let total = data["page"]["total"]
+        .as_u64()
+        .or_else(|| data["total"].as_u64());
+    let last =
+        items.len() < size || total.is_some_and(|n| ((page - 1) * size + items.len()) as u64 >= n);
+    Ok((result, last))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -541,6 +563,12 @@ fn failure_token(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn fault_status(error: &PluginFault) -> Option<u16> {
+    error
+        .http_status
+        .or_else(|| error.response.as_ref().map(|r| r.status))
+}
+
 fn probe_failure(error: &PluginFault) -> Option<ProbeFailure> {
     let details = error.details.as_ref().unwrap_or(&Value::Null);
     let provider = &details["provider"];
@@ -550,7 +578,7 @@ fn probe_failure(error: &PluginFault) -> Option<ProbeFailure> {
         retry_after_ms: provider["retry_after_ms"]
             .as_u64()
             .or_else(|| details["retry_after_ms"].as_u64()),
-        http_status: error.http_status,
+        http_status: fault_status(error),
     };
     (failure.classification.is_some()
         || failure.code.is_some()
@@ -592,9 +620,7 @@ fn audio_error(code: Option<&str>, message: &str) -> Option<AudioSignal> {
 }
 
 fn audio_fault(e: &PluginFault) -> Option<AudioSignal> {
-    if e.http_status
-        .is_some_and(|status| !matches!(status, 200 | 400 | 422))
-    {
+    if fault_status(e).is_some_and(|status| !matches!(status, 200 | 400 | 422)) {
         return None;
     }
     let details = e.details.as_ref().unwrap_or(&Value::Null);
@@ -605,32 +631,22 @@ fn audio_fault(e: &PluginFault) -> Option<AudioSignal> {
     if let Some(signal) = audio_error(code, &e.message) {
         return Some(signal);
     }
-    // CPR 3.68 keeps provider errors as JSON strings, or response bytes.
-    let body = &provider["response"]["body"];
-    let bytes = body.as_array().and_then(|items| {
-        items
-            .iter()
-            .map(|v| u8::try_from(v.as_u64()?).ok())
-            .collect::<Option<Vec<_>>>()
-    });
-    let parsed = bytes.and_then(|data| serde_json::from_slice(&data).ok());
-    for raw in [
-        &provider["raw_upstream_error"],
-        parsed.as_ref().unwrap_or(body),
-    ] {
-        let data = json_field(raw);
+    // RPC v9 carries the raw HTTP response separately from the provider details.
+    let from_json = |data: &Value| {
         let error = data
             .get("error")
             .or_else(|| data.pointer("/response/error"))
-            .unwrap_or(&data);
-        if let Some(signal) = audio_error(
+            .unwrap_or(data);
+        audio_error(
             error["code"].as_str(),
             error["message"].as_str().unwrap_or_default(),
-        ) {
-            return Some(signal);
-        }
-    }
-    None
+        )
+    };
+    from_json(&json_field(&provider["raw_upstream_error"])).or_else(|| {
+        let response = e.response.as_ref()?;
+        let data = serde_json::from_slice(&response.body).ok()?;
+        from_json(&data)
+    })
 }
 
 pub async fn execute(
@@ -864,13 +880,36 @@ pub async fn execute(
             diagnostics,
         });
     }
+    let mut schedule_blocked = false;
     let (message, typed_permanent, failure) = match result {
         Ok(Err(e)) => {
             let permanent = matches!(
                 e.code,
                 ErrorCode::InvalidInput | ErrorCode::PermissionDenied
-            ) || matches!(e.http_status, Some(400 | 401 | 403 | 404));
+            ) || matches!(fault_status(&e), Some(400 | 401 | 403 | 404));
             let failure = probe_failure(&e);
+            // A queued account may have crossed a shift boundary. Only a local
+            // refusal plus a live, matching account can establish this condition.
+            if e.send_state == gateway_plugin_sdk::SendState::NotSent
+                && failure.as_ref().is_some_and(|f| {
+                    f.classification.as_deref() == Some("no_available_provider")
+                        || f.code.as_deref() == Some("no_available_provider")
+                })
+            {
+                let query = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("accountId", &job.account_id)
+                    .finish();
+                let uri = format!("/api/admin/accounts/quota?{query}");
+                let timeout = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+                let until = parent_deadline.map_or(timeout, |d| d.min(timeout));
+                if let Ok(Ok(data)) =
+                    tokio::time::timeout_at(until, admin(host, "GET", &uri, None)).await
+                {
+                    let a = &data["account"];
+                    schedule_blocked = a["id"] == job.account_id
+                        && matches!(a["scheduleDuty"].as_str(), Some("offDuty" | "quotaReached"));
+                }
+            }
             (e.message, permanent, failure)
         }
         Ok(Ok(())) => ("模型回答为空或缺少有效正文".into(), false, None),
@@ -896,7 +935,9 @@ pub async fn execute(
         .iter()
         .any(|s| lower.contains(s));
     // Keep raw host faults, provider bodies and headers out of user-visible records.
-    let kind = if timed_out && host_limited {
+    let kind = if schedule_blocked {
+        "schedule_blocked"
+    } else if timed_out && host_limited {
         "host_budget_timeout"
     } else if timed_out {
         "request_timeout"
@@ -907,7 +948,9 @@ pub async fn execute(
     };
     Err(Box::new(ExecutionError {
         request_id,
-        message: if timed_out && host_limited {
+        message: if schedule_blocked {
+            "非当班或班次额度达限，已跳过检测".into()
+        } else if timed_out && host_limited {
             format!(
                 "宿主调用预算超时（本次请求窗口约{:.1}秒，正文{:.1}KB，流数据{:.1}KB）",
                 budget_ms.unwrap_or_default() as f64 / 1000.0,
@@ -1235,11 +1278,17 @@ mod tests {
         error.details = Some(json!({"provider":{"code":"invalid_value"}}));
         assert_eq!(audio_fault(&error), None);
         let bytes = br#"{"error":{"code":"invalid_value","message":"Audio input is not supported by this model."}}"#;
-        error.details = Some(json!({"provider":{"response":{"body":bytes.as_slice()}}}));
-        assert_eq!(audio_fault(&error), Some(AudioSignal::Unsupported));
-        error.http_status = Some(403);
-        assert_eq!(audio_fault(&error), None);
         error.http_status = None;
+        error.response = Some(Box::new(gateway_plugin_sdk::FaultResponse {
+            status: 400,
+            content_type: None,
+            headers: vec![],
+            body: bytes.to_vec(),
+        }));
+        assert_eq!(audio_fault(&error), Some(AudioSignal::Unsupported));
+        error.response.as_mut().unwrap().status = 403;
+        assert_eq!(audio_fault(&error), None);
+        error.response = None;
         error.details = Some(json!({"provider":{"code":"audio_too_short"}}));
         assert_eq!(audio_fault(&error), Some(AudioSignal::TooShort));
     }
